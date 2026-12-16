@@ -118,80 +118,281 @@ interface AnomalyRegionItem {
   description: string;
 }
 
+interface ForensicDamageRoi {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  confidence: number;
+  className: string;
+}
+
+function percentile90(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9));
+  return sorted[idx];
+}
+
+function loadImageFromDataUrl(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = (err) => reject(err);
+    img.src = dataUrl;
+  });
+}
+
 /**
- * Menghitung perkiraan blok anomali kompresi/tekstur lokal (8x8 grid) di sisi client (HTML5 Canvas)
- * sebagai fallback apabila laporan lama belum memiliki data anomalyRegions dari Python ELA.
+ * Menghitung perkiraan blok anomali kompresi/ELA lokal terkalibrasi (8x8 grid) di sisi client (HTML5 Canvas):
+ * - Rekompresi JPEG quality=0.90 nyata (Error Level Analysis) + residual kromatik (Chromatic ELA)
+ * - Peredaman latar langit/vegetasi agar tepi dedaunan/awan kontras tinggi di atas foto tidak meleset
+ * - Kalibrasi kontras ELA patch-vs-ring pada ROI objek kerusakan terdeteksi (YOLO) bila terukur anomali nyata
  */
-function computeClientCanvasAnomalyRegions(imgEl: HTMLImageElement, gridSize = 8): AnomalyRegionItem[] {
+async function computeClientCanvasAnomalyRegions(
+  imgEl: HTMLImageElement,
+  damageRois: ForensicDamageRoi[] = [],
+  gridSize = 8
+): Promise<AnomalyRegionItem[]> {
   try {
-    const w = Math.min(320, imgEl.naturalWidth || 320);
-    const h = Math.min(240, imgEl.naturalHeight || 240);
-    if (w < 32 || h < 32) return [];
+    const natW = imgEl.naturalWidth || 0;
+    const natH = imgEl.naturalHeight || 0;
+    if (natW < 32 || natH < 32) return [];
 
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return [];
+    const maxSide = 480;
+    const scale = Math.min(1, maxSide / Math.max(natW, natH));
+    const w = Math.max(32, Math.round(natW * scale));
+    const h = Math.max(32, Math.round(natH * scale));
 
-    ctx.drawImage(imgEl, 0, 0, w, h);
-    const imgData = ctx.getImageData(0, 0, w, h).data;
+    const origCanvas = document.createElement('canvas');
+    origCanvas.width = w;
+    origCanvas.height = h;
+    const origCtx = origCanvas.getContext('2d');
+    if (!origCtx) return [];
+
+    origCtx.drawImage(imgEl, 0, 0, w, h);
+    const origData = origCtx.getImageData(0, 0, w, h).data;
+
+    // Re-encode to JPEG q=0.90 to compute true JPEG Error Level Analysis (ELA)
+    const jpegUrl = origCanvas.toDataURL('image/jpeg', 0.9);
+    const resavedImg = await loadImageFromDataUrl(jpegUrl);
+    const resavedCanvas = document.createElement('canvas');
+    resavedCanvas.width = w;
+    resavedCanvas.height = h;
+    const resavedCtx = resavedCanvas.getContext('2d');
+    if (!resavedCtx) return [];
+    resavedCtx.drawImage(resavedImg, 0, 0, w, h);
+    const resavedData = resavedCtx.getImageData(0, 0, w, h).data;
+
+    const totalPixels = w * h;
+    const pixelEla = new Float32Array(totalPixels);
+    const pixelCela = new Float32Array(totalPixels);
+    const bgMask = new Uint8Array(totalPixels);
+
+    for (let i = 0; i < totalPixels; i++) {
+      const p = i * 4;
+      const r0 = origData[p];
+      const g0 = origData[p + 1];
+      const b0 = origData[p + 2];
+      const dR = Math.abs(r0 - resavedData[p]);
+      const dG = Math.abs(g0 - resavedData[p + 1]);
+      const dB = Math.abs(b0 - resavedData[p + 2]);
+      pixelEla[i] = (dR + dG + dB) / 3.0;
+      pixelCela[i] = (Math.abs(dR - dG) + Math.abs(dG - dB)) / 2.0;
+
+      const isFoliage = g0 > r0 + 12 && g0 > b0 + 10;
+      const isSky = b0 > 140 && b0 >= r0 && g0 > 120;
+      if (isFoliage || isSky) {
+        bgMask[i] = 1;
+      }
+    }
 
     const cellW = Math.max(1, Math.floor(w / gridSize));
     const cellH = Math.max(1, Math.floor(h / gridSize));
     const scores: number[][] = Array.from({ length: gridSize }, () => Array(gridSize).fill(0));
 
-    // Hitung energi gradien frekuensi tinggi & deviasi blok 8x8 JPEG lokal
     for (let r = 0; r < gridSize; r++) {
       const y0 = r * cellH;
-      const y1 = r === gridSize - 1 ? h - 1 : (r + 1) * cellH - 1;
+      const y1 = r === gridSize - 1 ? h : (r + 1) * cellH;
       for (let c = 0; c < gridSize; c++) {
         const x0 = c * cellW;
-        const x1 = c === gridSize - 1 ? w - 1 : (c + 1) * cellW - 1;
-        let sumDiff = 0;
+        const x1 = c === gridSize - 1 ? w : (c + 1) * cellW;
+        const elaVals: number[] = [];
+        const celaVals: number[] = [];
+        let elaSum = 0;
+        let bgCount = 0;
         let count = 0;
+
         for (let y = y0; y < y1; y++) {
+          const rowOff = y * w;
           for (let x = x0; x < x1; x++) {
-            const idx = (y * w + x) * 4;
-            const rightIdx = (y * w + (x + 1)) * 4;
-            const downIdx = ((y + 1) * w + x) * 4;
-            const gx =
-              Math.abs(imgData[idx] - imgData[rightIdx]) +
-              Math.abs(imgData[idx + 1] - imgData[rightIdx + 1]) +
-              Math.abs(imgData[idx + 2] - imgData[rightIdx + 2]);
-            const gy =
-              Math.abs(imgData[idx] - imgData[downIdx]) +
-              Math.abs(imgData[idx + 1] - imgData[downIdx + 1]) +
-              Math.abs(imgData[idx + 2] - imgData[downIdx + 2]);
-            sumDiff += (gx + gy) / 6.0;
+            const idx = rowOff + x;
+            const eVal = pixelEla[idx];
+            elaSum += eVal;
+            elaVals.push(eVal);
+            celaVals.push(pixelCela[idx]);
+            bgCount += bgMask[idx];
             count++;
           }
         }
-        scores[r][c] = count > 0 ? sumDiff / count : 0;
+        if (count > 0) {
+          const bgRatio = bgCount / count;
+          const rawScore = 0.5 * (elaSum / count) + 0.5 * percentile90(elaVals) + 0.35 * percentile90(celaVals);
+          scores[r][c] = rawScore * (1.0 - 0.55 * bgRatio);
+        }
       }
     }
 
     const flat = scores.flat();
     const mean = flat.reduce((a, b) => a + b, 0) / Math.max(1, flat.length);
     const variance = flat.reduce((a, b) => a + (b - mean) * (b - mean), 0) / Math.max(1, flat.length);
-    const std = Math.sqrt(variance) || 1;
+    const std = Math.sqrt(variance) || 1e-5;
 
+    const zGrid: number[][] = Array.from({ length: gridSize }, (_, r) =>
+      Array.from({ length: gridSize }, (_, c) => (scores[r][c] - mean) / std)
+    );
+
+    const colLetters = 'ABCDEFGH';
+    const regions: AnomalyRegionItem[] = [];
+
+    // 1. Kalibrasi kontras ELA patch-vs-ring pada objek kerusakan terdeteksi (YOLO)
+    let bestRoi: {
+      bx1: number;
+      by1: number;
+      bx2: number;
+      by2: number;
+      contrastRatio: number;
+      roiPeakZ: number;
+      rank: number;
+    } | null = null;
+
+    for (const roi of damageRois) {
+      const bx1 = Math.max(0, Math.min(w - 1, Math.round((roi.x1 / natW) * w)));
+      const by1 = Math.max(0, Math.min(h - 1, Math.round((roi.y1 / natH) * h)));
+      const bx2 = Math.max(0, Math.min(w, Math.round((roi.x2 / natW) * w)));
+      const by2 = Math.max(0, Math.min(h, Math.round((roi.y2 / natH) * h)));
+      const bw = bx2 - bx1;
+      const bh = by2 - by1;
+      if (bw < 10 || bh < 10) continue;
+      const areaRatio = (bw * bh) / (w * h);
+      if (areaRatio < 0.015 || areaRatio > 0.65) continue;
+
+      const rx1 = Math.max(0, Math.floor(bx1 - 0.25 * bw));
+      const ry1 = Math.max(0, Math.floor(by1 - 0.25 * bh));
+      const rx2 = Math.min(w, Math.ceil(bx2 + 0.25 * bw));
+      const ry2 = Math.min(h, Math.ceil(by2 + 0.25 * bh));
+
+      const innerVals: number[] = [];
+      const outerVals: number[] = [];
+      let innerSum = 0;
+      let outerSum = 0;
+
+      for (let y = ry1; y < ry2; y++) {
+        const rowOff = y * w;
+        for (let x = rx1; x < rx2; x++) {
+          const val = pixelEla[rowOff + x];
+          if (x >= bx1 && x < bx2 && y >= by1 && y < by2) {
+            innerSum += val;
+            innerVals.push(val);
+          } else {
+            outerSum += val;
+            outerVals.push(val);
+          }
+        }
+      }
+      if (innerVals.length === 0 || outerVals.length === 0) continue;
+
+      const meanRatio = (innerSum / innerVals.length) / (outerSum / outerVals.length + 1e-5);
+      const p90Ratio = percentile90(innerVals) / (percentile90(outerVals) + 1e-5);
+      const contrastRatio = Math.max(meanRatio, p90Ratio);
+
+      const c0 = Math.max(0, Math.min(gridSize - 1, Math.floor((bx1 / w) * gridSize)));
+      const c1 = Math.max(c0, Math.min(gridSize - 1, Math.floor(((bx2 - 1) / w) * gridSize)));
+      const r0 = Math.max(0, Math.min(gridSize - 1, Math.floor((by1 / h) * gridSize)));
+      const r1 = Math.max(r0, Math.min(gridSize - 1, Math.floor(((by2 - 1) / h) * gridSize)));
+      let roiPeakZ = -99;
+      for (let rr = r0; rr <= r1; rr++) {
+        for (let cc = c0; cc <= c1; cc++) {
+          if (zGrid[rr][cc] > roiPeakZ) roiPeakZ = zGrid[rr][cc];
+        }
+      }
+
+      if (contrastRatio >= 1.04 || roiPeakZ >= 1.0) {
+        const sizeWeight = areaRatio <= 0.45 ? 1.0 : 0.85;
+        const rank = contrastRatio * (0.6 + 0.4 * (roi.confidence || 0.6)) * sizeWeight;
+        if (!bestRoi || rank > bestRoi.rank) {
+          bestRoi = { bx1, by1, bx2, by2, contrastRatio, roiPeakZ, rank };
+        }
+      }
+    }
+
+    if (bestRoi) {
+      const rawXPct = (bestRoi.bx1 / w) * 100;
+      const rawYPct = (bestRoi.by1 / h) * 100;
+      const rawWPct = ((bestRoi.bx2 - bestRoi.bx1) / w) * 100;
+      const rawHPct = ((bestRoi.by2 - bestRoi.by1) / h) * 100;
+      const padX = Math.min(3.5, rawWPct * 0.12);
+      const padY = Math.min(3.5, rawHPct * 0.12);
+
+      const x_pct = Number(Math.max(0, rawXPct - padX).toFixed(1));
+      const y_pct = Number(Math.max(0, rawYPct - padY).toFixed(1));
+      const x2_pct = Number(Math.min(100, rawXPct + rawWPct + padX).toFixed(1));
+      const y2_pct = Number(Math.min(100, rawYPct + rawHPct + padY).toFixed(1));
+      const w_pct = Number(Math.max(4, x2_pct - x_pct).toFixed(1));
+      const h_pct = Number(Math.max(4, y2_pct - y_pct).toFixed(1));
+      const area_pct = Number(((w_pct * h_pct) / 100).toFixed(1));
+
+      const cMin = Math.max(0, Math.min(gridSize - 1, Math.floor((x_pct / 100) * gridSize)));
+      const cMax = Math.max(cMin, Math.min(gridSize - 1, Math.floor(((x_pct + w_pct - 0.1) / 100) * gridSize)));
+      const rMin = Math.max(0, Math.min(gridSize - 1, Math.floor((y_pct / 100) * gridSize)));
+      const rMax = Math.max(rMin, Math.min(gridSize - 1, Math.floor(((y_pct + h_pct - 0.1) / 100) * gridSize)));
+
+      const cx = x_pct + w_pct / 2;
+      const cy = y_pct + h_pct / 2;
+      const horiz = cx < 35 ? 'Kiri' : cx > 65 ? 'Kanan' : 'Tengah';
+      const vert = cy < 35 ? 'Atas' : cy > 65 ? 'Bawah' : 'Tengah';
+      const sector = horiz === 'Tengah' && vert === 'Tengah' ? 'Tengah' : `${vert}-${horiz}`;
+
+      const startRef = `${colLetters[cMin]}${rMin + 1}`;
+      const endRef = `${colLetters[cMax]}${rMax + 1}`;
+      const gridCode = startRef === endRef ? startRef : `${startRef}-${endRef}`;
+      const anomaly_score = Number(
+        Math.min(
+          0.96,
+          Math.max(0.66, 0.62 + Math.max(0, bestRoi.contrastRatio - 1.0) * 1.4 + Math.max(0, bestRoi.roiPeakZ) * 0.06)
+        ).toFixed(2)
+      );
+
+      regions.push({
+        id: 'canvas-ela-1',
+        grid_ref: `Blok ${gridCode} (${sector})`,
+        sector,
+        x_pct,
+        y_pct,
+        w_pct,
+        h_pct,
+        area_pct,
+        anomaly_score,
+        z_score: Number(Math.max(bestRoi.roiPeakZ, (bestRoi.contrastRatio - 1.0) * 10).toFixed(2)),
+        description: `Deviasi kompresi/ELA lokal pada area objek kerusakan di ${sector} [Blok ${gridCode}] (rasio ELA vs permukaan sekitar ${bestRoi.contrastRatio.toFixed(2)}×, mencakup ${area_pct}% area gambar).`,
+      });
+    }
+
+    // 2. Kandidat blok grid BG-dampened ELA dengan z_score tertinggi (hindari tumpang tindih dengan ROI #1)
     const candidates: Array<{ r: number; c: number; z: number }> = [];
     for (let r = 0; r < gridSize; r++) {
       for (let c = 0; c < gridSize; c++) {
-        candidates.push({ r, c, z: (scores[r][c] - mean) / std });
+        candidates.push({ r, c, z: zGrid[r][c] });
       }
     }
     candidates.sort((a, b) => b.z - a.z);
 
     const used: boolean[][] = Array.from({ length: gridSize }, () => Array(gridSize).fill(false));
-    const colLetters = 'ABCDEFGH';
-    const regions: AnomalyRegionItem[] = [];
 
     for (const cand of candidates) {
       if (regions.length >= 2) break;
       if (used[cand.r][cand.c]) continue;
-      if (cand.z < 0.75 && regions.length > 0) break;
+      if (cand.z < (regions.length > 0 ? 1.15 : 0.85) && regions.length > 0) break;
 
       let rMin = cand.r;
       let rMax = cand.r;
@@ -199,8 +400,8 @@ function computeClientCanvasAnomalyRegions(imgEl: HTMLImageElement, gridSize = 8
       let cMax = cand.c;
       for (let nr = Math.max(0, cand.r - 1); nr <= Math.min(gridSize - 1, cand.r + 1); nr++) {
         for (let nc = Math.max(0, cand.c - 1); nc <= Math.min(gridSize - 1, cand.c + 1); nc++) {
-          const nz = (scores[nr][nc] - mean) / std;
-          if (!used[nr][nc] && nz >= Math.max(0.65, cand.z * 0.55)) {
+          const nz = zGrid[nr][nc];
+          if (!used[nr][nc] && nz >= Math.max(0.85, cand.z * 0.65)) {
             rMin = Math.min(rMin, nr);
             rMax = Math.max(rMax, nr);
             cMin = Math.min(cMin, nc);
@@ -215,8 +416,23 @@ function computeClientCanvasAnomalyRegions(imgEl: HTMLImageElement, gridSize = 8
       const y_pct = Number(((rMin / gridSize) * 100).toFixed(1));
       const w_pct = Number((((cMax - cMin + 1) / gridSize) * 100).toFixed(1));
       const h_pct = Number((((rMax - rMin + 1) / gridSize) * 100).toFixed(1));
-      const area_pct = Number(((w_pct * h_pct) / 100).toFixed(1));
 
+      const overlapsExisting = regions.some((reg) => {
+        const ix1 = Math.max(x_pct, reg.x_pct);
+        const iy1 = Math.max(y_pct, reg.y_pct);
+        const ix2 = Math.min(x_pct + w_pct, reg.x_pct + reg.w_pct);
+        const iy2 = Math.min(y_pct + h_pct, reg.y_pct + reg.h_pct);
+        const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+        const curArea = Math.max(1e-5, w_pct * h_pct);
+        const cx = x_pct + w_pct / 2;
+        const cy = y_pct + h_pct / 2;
+        const centerInside =
+          cx >= reg.x_pct && cx <= reg.x_pct + reg.w_pct && cy >= reg.y_pct && cy <= reg.y_pct + reg.h_pct;
+        return centerInside || inter / curArea >= 0.3;
+      });
+      if (overlapsExisting) continue;
+
+      const area_pct = Number(((w_pct * h_pct) / 100).toFixed(1));
       const cx = x_pct + w_pct / 2;
       const cy = y_pct + h_pct / 2;
       const horiz = cx < 35 ? 'Kiri' : cx > 65 ? 'Kanan' : 'Tengah';
@@ -239,7 +455,7 @@ function computeClientCanvasAnomalyRegions(imgEl: HTMLImageElement, gridSize = 8
         area_pct,
         anomaly_score,
         z_score: Number(cand.z.toFixed(2)),
-        description: `Deviasi tekstur/kompresi lokal tertinggi di area ${sector} [Blok ${gridCode}] (${cand.z.toFixed(1)}σ di atas rata-rata citra, mencakup ${area_pct}% area gambar).`,
+        description: `Deviasi kompresi/ELA lokal tertinggi di area ${sector} [Blok ${gridCode}] (${cand.z.toFixed(1)}σ di atas rata-rata citra, mencakup ${area_pct}% area gambar).`,
       });
     }
 
@@ -261,10 +477,12 @@ const ReportDetail: React.FC = () => {
   const [currentStatus, setCurrentStatus] = useState('');
   const [evidenceViewMode, setEvidenceViewMode] = useState<EvidenceViewMode>('FORENSIC');
   const [imageDimensions, setImageDimensions] = useState<Record<string, { width: number; height: number }>>({});
-  const [clientAnomalyRegions, setClientAnomalyRegions] = useState<AnomalyRegionItem[]>([]);
+  const [clientAnomalyRegions, setClientAnomalyRegions] = useState<Record<string, AnomalyRegionItem[]>>({});
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
+    setClientAnomalyRegions({});
+    setImageDimensions({});
     fetchReport();
   }, [id]);
 
@@ -492,6 +710,7 @@ const ReportDetail: React.FC = () => {
     const evVerif = firstEvVerif;
     const details = parsedAuthDetails;
 
+    const TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60;
     const TAMPER_REVIEW_THRESHOLD = 0.78;
     const TAMPER_CRITICAL_THRESHOLD = 0.85;
     const MISSING_EXIF_WARNING_TEXT =
@@ -521,7 +740,7 @@ const ReportDetail: React.FC = () => {
       details?.status ||
       'UNDETERMINED';
 
-    const detectorConfidence: number | null =
+    let detectorConfidence: number | null =
       typeof evVerif?.detectorConfidence === 'number' ? evVerif.detectorConfidence : null;
 
     let aiGeneratedProb: number | null =
@@ -558,8 +777,24 @@ const ReportDetail: React.FC = () => {
       }
     }
 
-    // Selaraskan data lama di DB dengan ambang TAMPER_CRITICAL_THRESHOLD (0.85) dan TAMPER_REVIEW_THRESHOLD (0.78)
+    const isTamperedNoExif =
+      (missingCameraExif || !hasCameraExif) &&
+      tamperedProb !== null &&
+      tamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD;
+
+    // Selaraskan data lama di DB dengan ambang TAMPER_CRITICAL_THRESHOLD (0.85), TAMPER_REVIEW_THRESHOLD (0.78),
+    // serta aturan ketat tanpa EXIF (TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60)
     if (
+      isTamperedNoExif &&
+      (aiGeneratedProb === null || aiGeneratedProb < 0.75) &&
+      tamperedProb !== null &&
+      tamperedProb < TAMPER_CRITICAL_THRESHOLD &&
+      status !== 'SUSPECTED_AI_GENERATED' &&
+      status !== 'SUSPECTED_AI_AND_TAMPERED'
+    ) {
+      status = 'POTENTIALLY_EDITED';
+      detectorConfidence = tamperedProb;
+    } else if (
       (status === 'SUSPECTED_TAMPERED' || status === 'LIKELY_MANIPULATED' || status === 'POTENTIALLY_EDITED') &&
       (aiGeneratedProb === null || aiGeneratedProb < 0.75) &&
       tamperedProb !== null &&
@@ -578,6 +813,7 @@ const ReportDetail: React.FC = () => {
       status = 'SUSPECTED_AI_GENERATED';
     } else if (
       status === 'NEEDS_MANUAL_REVIEW' &&
+      !isTamperedNoExif &&
       (aiGeneratedProb === null || aiGeneratedProb < 0.5) &&
       tamperedProb !== null &&
       tamperedProb < TAMPER_REVIEW_THRESHOLD
@@ -588,6 +824,9 @@ const ReportDetail: React.FC = () => {
     const shouldShowLocalEla =
       status === 'SUSPECTED_TAMPERED' ||
       status === 'SUSPECTED_AI_AND_TAMPERED' ||
+      status === 'POTENTIALLY_EDITED' ||
+      status === 'SUSPICIOUS' ||
+      isTamperedNoExif ||
       (status === 'NEEDS_MANUAL_REVIEW' && (tamperedProb ?? 0) >= TAMPER_REVIEW_THRESHOLD);
 
     const serverRegions: AnomalyRegionItem[] =
@@ -597,10 +836,12 @@ const ReportDetail: React.FC = () => {
           ? details.anomaly_regions
           : [];
 
+    const firstEvKey = String(report.evidence?.[0]?.id || 0);
+    const primaryClientRegions = clientAnomalyRegions[firstEvKey] || [];
     const anomalyRegions: AnomalyRegionItem[] = shouldShowLocalEla
       ? serverRegions.length > 0
         ? serverRegions
-        : clientAnomalyRegions
+        : primaryClientRegions
       : [];
 
     const models: Record<string, { predicted_class: string; confidence: number; probabilities?: Record<string, number> }> =
@@ -661,13 +902,20 @@ const ReportDetail: React.FC = () => {
           ? 'Indikasi Ganda: Generasi AI & Manipulasi Digital'
           : 'Probabilitas Tinggi Citra Generasi AI (Full-Frame Synthesis)';
       indicatorMode = 'FULL_FRAME_AI';
-    } else if (
-      status === 'SUSPECTED_TAMPERED' ||
-      status === 'LIKELY_MANIPULATED' ||
-      status === 'POTENTIALLY_EDITED'
-    ) {
+    } else if (status === 'SUSPECTED_TAMPERED' || status === 'LIKELY_MANIPULATED') {
       imageAnalysisLabel = 'Edited Image';
       imageAnalysisSublabel = 'Probabilitas Tinggi Manipulasi / Suntingan Digital (>=85%)';
+      indicatorMode = 'LOCAL_ANOMALY_BOXES';
+    } else if (
+      status === 'POTENTIALLY_EDITED' ||
+      (isTamperedNoExif &&
+        status !== 'SUSPECTED_AI_GENERATED' &&
+        status !== 'SUSPECTED_AI_AND_TAMPERED')
+    ) {
+      imageAnalysisLabel = isTamperedNoExif ? 'Potentially Edited (No EXIF)' : 'Needs Manual Review';
+      imageAnalysisSublabel = isTamperedNoExif
+        ? 'Indikasi Editan / Manipulasi (>=60%) Tanpa EXIF — Perlu Verifikasi Manual'
+        : 'Indikasi Potensi Suntingan Digital — Perlu Verifikasi Manual';
       indicatorMode = 'LOCAL_ANOMALY_BOXES';
     } else if (status === 'NEEDS_MANUAL_REVIEW' || status === 'SUSPICIOUS') {
       imageAnalysisLabel = 'Needs Manual Review';
@@ -708,9 +956,13 @@ const ReportDetail: React.FC = () => {
         : '';
 
     let imageAnalysisReason: string = details?.imageAnalysisReason || details?.reason || '';
-    // Regenerate reason when legacy status was realigned with new thresholds (50%-77% -> LIKELY_AUTHENTIC, 78%-84% -> NEEDS_MANUAL_REVIEW)
+    // Regenerate reason when legacy status was realigned with new thresholds (50%-77% -> LIKELY_AUTHENTIC with EXIF, >=60% without EXIF -> POTENTIALLY_EDITED, 78%-84% -> NEEDS_MANUAL_REVIEW)
     if (
       !imageAnalysisReason ||
+      (isTamperedNoExif &&
+        (imageAnalysisReason.includes('diklasifikasikan asli') ||
+          imageAnalysisReason.includes('zona kompresi ringan') ||
+          status === 'POTENTIALLY_EDITED')) ||
       (status === 'LIKELY_AUTHENTIC' && tpP >= 0.5 && tpP < TAMPER_REVIEW_THRESHOLD) ||
       (status === 'NEEDS_MANUAL_REVIEW' && tpP >= TAMPER_REVIEW_THRESHOLD && tpP < TAMPER_CRITICAL_THRESHOLD)
     ) {
@@ -718,6 +970,8 @@ const ReportDetail: React.FC = () => {
         imageAnalysisReason = `Model ${aiModelLabel} mendeteksi probabilitas gambar generasi AI (FAKE) sebesar ${(aiP * 100).toFixed(1)}% (REAL: ${(realP * 100).toFixed(1)}%), melewati ambang batas kritis 75%. Artefak sintetis AI bersifat menyeluruh pada seluruh bidang citra (full-frame synthesis).`;
       } else if (imageAnalysisLabel === 'Edited Image') {
         imageAnalysisReason = `Model ${tpModelLabel} mendeteksi probabilitas manipulasi/editan (tampered) tinggi sebesar ${(tpP * 100).toFixed(1)}% (original: ${(origP * 100).toFixed(1)}%, melewati ambang kritis 85%), sedangkan model ${aiModelLabel} memprediksi foto kamera REAL (${(realP * 100).toFixed(1)}%).${topRegionNote}`;
+      } else if (imageAnalysisLabel === 'Potentially Edited (No EXIF)') {
+        imageAnalysisReason = `Model ${tpModelLabel} mencatat indikasi editan/manipulasi (tampered) sebesar ${(tpP * 100).toFixed(1)}% (original: ${(origP * 100).toFixed(1)}%) pada foto tanpa metadata kamera asli (EXIF). Karena skor tampered >= 60% tanpa EXIF kamera, foto tidak dapat dianggap asli/konsisten secara otomatis dan wajib diverifikasi manual oleh petugas.${topRegionNote}`;
       } else if (imageAnalysisLabel === 'Needs Manual Review') {
         if (indicatorMode === 'FULL_FRAME_AI') {
           imageAnalysisReason = `Model ${aiModelLabel} mencatat skor FAKE (AI) sebesar ${(aiP * 100).toFixed(1)}% (REAL: ${(realP * 100).toFixed(1)}%) pada zona ambang tengah (50%–74%). Perlu peninjauan manual petugas terhadap keaslian seluruh citra.`;
@@ -759,7 +1013,8 @@ const ReportDetail: React.FC = () => {
     const labelVariant: 'danger' | 'warning' | 'success' | 'default' =
       imageAnalysisLabel === 'AI Image Detected' || imageAnalysisLabel === 'Edited Image'
         ? 'danger'
-        : imageAnalysisLabel === 'Needs Manual Review' ||
+        : imageAnalysisLabel === 'Potentially Edited (No EXIF)' ||
+            imageAnalysisLabel === 'Needs Manual Review' ||
             imageAnalysisLabel === 'Unverified Source (No Camera EXIF)'
           ? 'warning'
           : imageAnalysisLabel === 'Original Image / No Manipulation'
@@ -775,6 +1030,7 @@ const ReportDetail: React.FC = () => {
       labelVariant,
       aiGeneratedProb,
       tamperedProb,
+      isTamperedNoExif,
       models,
       aiModelLabel,
       tpModelLabel,
@@ -982,147 +1238,232 @@ const ReportDetail: React.FC = () => {
                         })
                         .filter((item: any) => Boolean(item.parsedBox));
 
+                      const evServerRegions: AnomalyRegionItem[] =
+                        Array.isArray(ev?.verification?.authenticityDetails?.anomalyRegions) &&
+                        ev.verification.authenticityDetails.anomalyRegions.length > 0
+                          ? ev.verification.authenticityDetails.anomalyRegions
+                          : [];
+                      const evRegions =
+                        imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES'
+                          ? evServerRegions.length > 0
+                            ? evServerRegions
+                            : clientAnomalyRegions[evKey]?.length
+                              ? clientAnomalyRegions[evKey]
+                              : imgAnalysis.anomalyRegions
+                          : [];
+
+                      const forensicHeaderBanner = (() => {
+                        if (evidenceViewMode !== 'FORENSIC') return null;
+                        if (imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES') {
+                          const isHighTamper = imgAnalysis.imageAnalysisLabel === 'Edited Image';
+                          const text =
+                            imgAnalysis.isTamperedNoExif && imgAnalysis.tamperedProb !== null
+                              ? `Indikasi Editan/Manipulasi (${(imgAnalysis.tamperedProb * 100).toFixed(1)}%) Tanpa EXIF — Perlu Verifikasi Manual`
+                              : isHighTamper && imgAnalysis.tamperedProb !== null
+                                ? `Indikasi Manipulasi Tinggi (${(imgAnalysis.tamperedProb * 100).toFixed(1)}%)${imgAnalysis.missingCameraExif ? ' Tanpa EXIF' : ''} — Perlu Verifikasi Manual`
+                                : imgAnalysis.tamperedProb !== null
+                                  ? `Indikasi Editan (${(imgAnalysis.tamperedProb * 100).toFixed(1)}%) — Perlu Verifikasi Manual`
+                                  : `${imgAnalysis.imageAnalysisLabel} — Perlu Verifikasi Manual`;
+                          return {
+                            bgClass: isHighTamper ? 'bg-danger text-white' : 'bg-amber-600 text-white',
+                            icon: 'alert' as const,
+                            text,
+                          };
+                        }
+                        if (imgAnalysis.indicatorMode === 'VERIFIED_CLEAN') {
+                          if (imgAnalysis.isTamperedNoExif && imgAnalysis.tamperedProb !== null) {
+                            return {
+                              bgClass: 'bg-amber-600 text-white',
+                              icon: 'alert' as const,
+                              text: `Indikasi Editan/Manipulasi (${(imgAnalysis.tamperedProb * 100).toFixed(1)}%) Tanpa EXIF — Perlu Verifikasi Manual`,
+                            };
+                          }
+                          if (imgAnalysis.missingCameraExif || !imgAnalysis.hasCameraExif) {
+                            return {
+                              bgClass: 'bg-amber-600 text-white',
+                              icon: 'alert' as const,
+                              text: 'No AI/Tamper Signal — Unverified Source (No EXIF)',
+                            };
+                          }
+                          return {
+                            bgClass: 'bg-emerald-700 text-white',
+                            icon: 'check' as const,
+                            text: 'Original Image / No Manipulation Detected',
+                          };
+                        }
+                        return null;
+                      })();
+
                       return (
                         <div key={evKey} className="space-y-2">
-                          <div className="relative bg-surface-muted rounded-lg overflow-hidden border border-border flex items-center justify-center">
-                            {ev.fileType?.includes('image') || ev.fileUrl?.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
-                              <div className="relative inline-block max-w-full">
-                                <img
-                                  src={imgUrl}
-                                  alt="Bukti Laporan"
-                                  crossOrigin="anonymous"
-                                  onLoad={(e) => {
-                                    const naturalW = e.currentTarget.naturalWidth;
-                                    const naturalH = e.currentTarget.naturalHeight;
-                                    if (naturalW > 0 && naturalH > 0) {
-                                      setImageDimensions((prev) => {
-                                        const cur = prev[evKey];
-                                        if (cur && cur.width === naturalW && cur.height === naturalH) {
-                                          return prev;
-                                        }
-                                        return { ...prev, [evKey]: { width: naturalW, height: naturalH } };
-                                      });
-                                    }
-                                    if (clientAnomalyRegions.length === 0) {
-                                      const computed = computeClientCanvasAnomalyRegions(e.currentTarget);
-                                      if (computed.length > 0) {
-                                        setClientAnomalyRegions(computed);
-                                      }
-                                    }
-                                  }}
-                                  className="block max-h-[540px] max-w-full w-auto h-auto"
-                                />
-
-                                {/* Mode 2: Interactive Forensic & AI Authenticity Overlay */}
-                                {evidenceViewMode === 'FORENSIC' && (
-                                  <div className="absolute inset-0 pointer-events-none">
-                                    {/* Case 1: Full-Frame AI Generation Indicator */}
-                                    {imgAnalysis.indicatorMode === 'FULL_FRAME_AI' && (
-                                      <div className="absolute inset-2 border-2 border-danger bg-danger/10 rounded-md flex flex-col justify-between p-3">
-                                        <div className="flex justify-between items-start">
-                                          <span className="bg-danger text-white text-[11px] font-bold px-2.5 py-1 rounded shadow">
-                                            FULL-FRAME AI INDICATOR · {imgAnalysis.imageAnalysisLabel.toUpperCase()}
-                                          </span>
-                                          {imgAnalysis.aiGeneratedProb !== null && (
-                                            <span className="bg-black/75 text-white text-[11px] font-mono px-2 py-0.5 rounded">
-                                              FAKE: {(imgAnalysis.aiGeneratedProb * 100).toFixed(1)}%
-                                            </span>
-                                          )}
-                                        </div>
-                                        <div className="bg-black/75 text-white text-[11px] p-2 rounded leading-snug">
-                                          Artefak generasi AI mencakup keseluruhan bidang citra (global synthesis), bukan tempelan/editan lokal pada satu titik saja.
-                                        </div>
-                                      </div>
-                                    )}
-
-                                    {/* Case 2: Local Anomaly Regions (ELA / Texture Variance) for Edited Image or Manual Review */}
-                                    {imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES' &&
-                                      imgAnalysis.anomalyRegions.map((reg, rIdx) => (
-                                        <div
-                                          key={reg.id || rIdx}
-                                          style={{
-                                            left: `${reg.x_pct}%`,
-                                            top: `${reg.y_pct}%`,
-                                            width: `${reg.w_pct}%`,
-                                            height: `${reg.h_pct}%`,
-                                          }}
-                                          className={`absolute border-2 border-dashed rounded transition-all ${
-                                            imgAnalysis.imageAnalysisLabel === 'Edited Image'
-                                              ? 'border-danger bg-danger/20 shadow-[0_0_0_1px_rgba(220,38,38,0.6)]'
-                                              : 'border-amber-400 bg-amber-500/20 shadow-[0_0_0_1px_rgba(245,158,11,0.6)]'
-                                          }`}
-                                        >
-                                          <div
-                                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold text-white rounded-br ${
-                                              imgAnalysis.imageAnalysisLabel === 'Edited Image'
-                                                ? 'bg-danger'
-                                                : 'bg-amber-600'
-                                            }`}
-                                          >
-                                            <span>
-                                              #{rIdx + 1} {reg.grid_ref}
-                                            </span>
-                                            <span>· {reg.area_pct}% area</span>
-                                          </div>
-                                        </div>
-                                      ))}
-
-                                    {/* Case 3: Verified Clean / Original Image Badge vs Unverified Source (No EXIF) */}
-                                    {imgAnalysis.indicatorMode === 'VERIFIED_CLEAN' && (
-                                      imgAnalysis.missingCameraExif || !imgAnalysis.hasCameraExif ? (
-                                        <div className="absolute top-3 left-3 bg-amber-600/90 text-white text-xs font-semibold px-3 py-1.5 rounded-md shadow flex items-center gap-1.5">
-                                          <ShieldAlert className="w-4 h-4 shrink-0" />
-                                          <span>No AI/Tamper Signal — Unverified Source (No EXIF)</span>
-                                        </div>
-                                      ) : (
-                                        <div className="absolute top-3 left-3 bg-emerald-700/90 text-white text-xs font-semibold px-3 py-1.5 rounded-md shadow flex items-center gap-1.5">
-                                          <ShieldCheck className="w-4 h-4 shrink-0" />
-                                          <span>Original Image / No Manipulation Detected</span>
-                                        </div>
-                                      )
-                                    )}
-                                  </div>
+                          <div className="rounded-lg overflow-hidden border border-border bg-surface-muted flex flex-col">
+                            {/* Dedicated non-overlapping top status banner for FORENSIC mode (never covers anomaly boxes) */}
+                            {forensicHeaderBanner && (
+                              <div
+                                className={`px-3 py-2 text-xs font-semibold flex items-center gap-2 border-b border-black/10 ${forensicHeaderBanner.bgClass}`}
+                              >
+                                {forensicHeaderBanner.icon === 'check' ? (
+                                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                                ) : (
+                                  <ShieldAlert className="w-4 h-4 shrink-0" />
                                 )}
-
-                                {/* Mode 3: YOLO Infrastructure Damage Bounding Box Overlay */}
-                                {evidenceViewMode === 'DAMAGE' && (
-                                  <div className="absolute inset-0 pointer-events-none">
-                                    {confirmedDamageItems.length > 0 ? (
-                                      confirmedDamageItems.map((item: any) =>
-                                        item.pctBox ? (
-                                          <div
-                                            key={item.key}
-                                            style={{
-                                              left: `${item.pctBox.left}%`,
-                                              top: `${item.pctBox.top}%`,
-                                              width: `${item.pctBox.width}%`,
-                                              height: `${item.pctBox.height}%`,
-                                            }}
-                                            className={`absolute border-2 rounded-sm transition-all ${item.style.boxClass}`}
-                                          >
-                                            <div
-                                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold leading-none rounded-br shadow whitespace-nowrap ${item.style.pillClass}`}
-                                            >
-                                              <span className="capitalize">{formatEnumLabel(item.className)}</span>
-                                              <span>· {Math.round(item.confidence * 100)}%</span>
-                                            </div>
-                                          </div>
-                                        ) : null
-                                      )
-                                    ) : (
-                                      <div className="absolute top-3 left-3 bg-slate-900/85 text-white text-xs font-medium px-3 py-1.5 rounded-md shadow flex items-center gap-1.5">
-                                        <Target className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                                        <span>Tidak ada kotak kerusakan terkonfirmasi (&gt;= 60%) pada foto ini</span>
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <div className="flex flex-col items-center justify-center h-full text-text-muted">
-                                <span className="text-sm font-medium">Video File</span>
+                                <span className="leading-snug">{forensicHeaderBanner.text}</span>
                               </div>
                             )}
+                            <div className="relative flex items-center justify-center">
+                              {ev.fileType?.includes('image') || ev.fileUrl?.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
+                                <div className="relative inline-block max-w-full">
+                                  <img
+                                    src={imgUrl}
+                                    alt="Bukti Laporan"
+                                    crossOrigin="anonymous"
+                                    onLoad={(e) => {
+                                      const targetImg = e.currentTarget;
+                                      const naturalW = targetImg.naturalWidth;
+                                      const naturalH = targetImg.naturalHeight;
+                                      if (naturalW > 0 && naturalH > 0) {
+                                        setImageDimensions((prev) => {
+                                          const cur = prev[evKey];
+                                          if (cur && cur.width === naturalW && cur.height === naturalH) {
+                                            return prev;
+                                          }
+                                          return { ...prev, [evKey]: { width: naturalW, height: naturalH } };
+                                        });
+                                      }
+                                      if (
+                                        evServerRegions.length === 0 &&
+                                        (!clientAnomalyRegions[evKey] || clientAnomalyRegions[evKey].length === 0)
+                                      ) {
+                                        const damageRois: ForensicDamageRoi[] = confirmedDamageItems
+                                          .filter((item: any) => Boolean(item.parsedBox))
+                                          .map((item: any) => ({
+                                            x1: item.parsedBox.x1,
+                                            y1: item.parsedBox.y1,
+                                            x2: item.parsedBox.x2,
+                                            y2: item.parsedBox.y2,
+                                            confidence: item.confidence,
+                                            className: item.className,
+                                          }));
+                                        void computeClientCanvasAnomalyRegions(targetImg, damageRois).then(
+                                          (computed) => {
+                                            if (computed.length > 0) {
+                                              setClientAnomalyRegions((prev) => ({ ...prev, [evKey]: computed }));
+                                            }
+                                          }
+                                        );
+                                      }
+                                    }}
+                                    className="block max-h-[540px] max-w-full w-auto h-auto"
+                                  />
+
+                                  {/* Mode 2: Interactive Forensic & AI Authenticity Overlay */}
+                                  {evidenceViewMode === 'FORENSIC' && (
+                                    <div className="absolute inset-0 pointer-events-none">
+                                      {/* Case 1: Full-Frame AI Generation Indicator */}
+                                      {imgAnalysis.indicatorMode === 'FULL_FRAME_AI' && (
+                                        <div className="absolute inset-2 border-2 border-danger bg-danger/10 rounded-md flex flex-col justify-between p-3">
+                                          <div className="flex justify-between items-start gap-2">
+                                            <span className="bg-danger text-white text-[11px] font-bold px-2.5 py-1 rounded shadow">
+                                              FULL-FRAME AI INDICATOR · {imgAnalysis.imageAnalysisLabel.toUpperCase()}
+                                            </span>
+                                            {imgAnalysis.aiGeneratedProb !== null && (
+                                              <span className="bg-black/75 text-white text-[11px] font-mono px-2 py-0.5 rounded shrink-0">
+                                                FAKE: {(imgAnalysis.aiGeneratedProb * 100).toFixed(1)}%
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="bg-black/75 text-white text-[11px] p-2 rounded leading-snug">
+                                            Artefak generasi AI mencakup keseluruhan bidang citra (global synthesis), bukan tempelan/editan lokal pada satu titik saja.
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {/* Case 2: Local Anomaly Regions (Calibrated ELA / Damage-ROI Discrepancy) */}
+                                      {imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES' &&
+                                        evRegions.map((reg, rIdx) => {
+                                          const placeAbove = reg.y_pct >= 11;
+                                          const placeBelow = !placeAbove && reg.y_pct + reg.h_pct <= 88;
+                                          const alignRight = reg.x_pct + reg.w_pct >= 68;
+                                          const vPosClass = placeAbove
+                                            ? 'bottom-full mb-1'
+                                            : placeBelow
+                                              ? 'top-full mt-1'
+                                              : 'top-1';
+                                          const hPosClass = alignRight ? 'right-0' : 'left-0';
+
+                                          return (
+                                            <div
+                                              key={reg.id || rIdx}
+                                              style={{
+                                                left: `${reg.x_pct}%`,
+                                                top: `${reg.y_pct}%`,
+                                                width: `${reg.w_pct}%`,
+                                                height: `${reg.h_pct}%`,
+                                              }}
+                                              className={`absolute border-2 border-dashed rounded transition-all ${
+                                                imgAnalysis.imageAnalysisLabel === 'Edited Image'
+                                                  ? 'border-danger bg-danger/20 shadow-[0_0_0_1px_rgba(220,38,38,0.65)]'
+                                                  : 'border-amber-400 bg-amber-500/20 shadow-[0_0_0_1px_rgba(245,158,11,0.65)]'
+                                              }`}
+                                            >
+                                              <div
+                                                className={`absolute ${vPosClass} ${hPosClass} z-20 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold leading-tight text-white rounded shadow-md whitespace-nowrap ${
+                                                  imgAnalysis.imageAnalysisLabel === 'Edited Image'
+                                                    ? 'bg-danger'
+                                                    : 'bg-amber-600'
+                                                }`}
+                                              >
+                                                <span>
+                                                  #{rIdx + 1} {reg.grid_ref}
+                                                </span>
+                                                <span>· {reg.area_pct}% area</span>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                    </div>
+                                  )}
+
+                                  {/* Mode 3: YOLO Infrastructure Damage Bounding Box Overlay */}
+                                  {evidenceViewMode === 'DAMAGE' && (
+                                    <div className="absolute inset-0 pointer-events-none">
+                                      {confirmedDamageItems.length > 0 ? (
+                                        confirmedDamageItems.map((item: any) =>
+                                          item.pctBox ? (
+                                            <div
+                                              key={item.key}
+                                              style={{
+                                                left: `${item.pctBox.left}%`,
+                                                top: `${item.pctBox.top}%`,
+                                                width: `${item.pctBox.width}%`,
+                                                height: `${item.pctBox.height}%`,
+                                              }}
+                                              className={`absolute border-2 rounded-sm transition-all ${item.style.boxClass}`}
+                                            >
+                                              <div
+                                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold leading-none rounded-br shadow whitespace-nowrap ${item.style.pillClass}`}
+                                              >
+                                                <span className="capitalize">{formatEnumLabel(item.className)}</span>
+                                                <span>· {Math.round(item.confidence * 100)}%</span>
+                                              </div>
+                                            </div>
+                                          ) : null
+                                        )
+                                      ) : (
+                                        <div className="absolute top-3 left-3 bg-slate-900/85 text-white text-xs font-medium px-3 py-1.5 rounded-md shadow flex items-center gap-1.5">
+                                          <Target className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                                          <span>Tidak ada kotak kerusakan terkonfirmasi (&gt;= 60%) pada foto ini</span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="flex flex-col items-center justify-center h-full text-text-muted py-10">
+                                  <span className="text-sm font-medium">Video File</span>
+                                </div>
+                              )}
+                            </div>
                           </div>
 
                           {/* Legend / summary list below image when DAMAGE mode is active */}
@@ -1515,7 +1856,10 @@ const ReportDetail: React.FC = () => {
                   </div>
                   {report.verification.contentConsistency === 'NEEDS_MANUAL_REVIEW' && (
                     <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 leading-snug">
-                      Pola kerusakan belum mencapai ambang klaim otomatis 60% atau memerlukan validasi visual manual oleh petugas sebelum routing instansi.
+                      {imgAnalysis.isTamperedNoExif && imgAnalysis.tamperedProb !== null
+                        ? `Foto tanpa metadata kamera EXIF terverifikasi dengan indikasi editan/manipulasi ${(imgAnalysis.tamperedProb * 100).toFixed(1)}% (>= 60%) — tidak dapat dinilai konsisten secara otomatis dan wajib diverifikasi manual sebelum routing instansi.`
+                        : gateReasons[0] ||
+                          'Pola kerusakan belum mencapai ambang klaim otomatis 60% atau memerlukan validasi visual manual oleh petugas sebelum routing instansi.'}
                     </p>
                   )}
                   {report.verification.contentConsistency === 'OUT_OF_CONTEXT' && (
@@ -1624,13 +1968,36 @@ const ReportDetail: React.FC = () => {
                     )}
 
                     {!imgAnalysis.hasAiMetadata && imgAnalysis.missingCameraExif && (
-                      <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] space-y-1">
+                      <div
+                        className={`rounded border p-2.5 text-[11px] space-y-1 ${
+                          imgAnalysis.isTamperedNoExif
+                            ? 'border-amber-400 bg-amber-100/80'
+                            : 'border-amber-300 bg-amber-50'
+                        }`}
+                      >
                         <div className="text-amber-900 font-semibold flex items-center gap-1.5">
                           <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-700" />
-                          <span>MISSING CAMERA EXIF — Peringatan Metadata Kamera</span>
+                          <span>
+                            {imgAnalysis.isTamperedNoExif && imgAnalysis.tamperedProb !== null
+                              ? `MISSING CAMERA EXIF + INDIKASI EDITAN (${(imgAnalysis.tamperedProb * 100).toFixed(1)}%)`
+                              : 'MISSING CAMERA EXIF — Peringatan Metadata Kamera'}
+                          </span>
                         </div>
                         <p className="text-amber-800 leading-snug">
-                          {imgAnalysis.missingExifWarningText} <strong>(Kualitas Bukti dibatasi maksimal MEDIUM)</strong>.
+                          {imgAnalysis.isTamperedNoExif && imgAnalysis.tamperedProb !== null ? (
+                            <>
+                              Foto tidak memiliki metadata kamera asli (EXIF) sekaligus menunjukkan skor tampered{' '}
+                              <strong>{(imgAnalysis.tamperedProb * 100).toFixed(1)}% (&ge; 60%)</strong> pada{' '}
+                              <code className="font-mono text-[10px]">{imgAnalysis.tpModelLabel}</code>. Status
+                              dinaikkan ke <strong>POTENTIALLY EDITED</strong> &amp; <strong>NEEDS REVIEW</strong>{' '}
+                              (Kualitas Bukti diturunkan dan routing otomatis ditahan hingga diverifikasi manual).
+                            </>
+                          ) : (
+                            <>
+                              {imgAnalysis.missingExifWarningText}{' '}
+                              <strong>(Kualitas Bukti dibatasi maksimal MEDIUM)</strong>.
+                            </>
+                          )}
                         </p>
                       </div>
                     )}
@@ -1686,48 +2053,53 @@ const ReportDetail: React.FC = () => {
                           </div>
                         )}
 
-                        {imgAnalysis.tamperedProb !== null && (
-                          <div className="space-y-1 pt-1.5 border-t border-border/50">
-                            <div className="flex justify-between items-center">
-                              <span className="text-text-secondary font-medium">
-                                2. Indikasi Foto Editan (<code className="font-mono text-[10px]">{imgAnalysis.tpModelLabel}</code>)
-                              </span>
-                              <span
-                                className={`font-semibold ${
-                                  imgAnalysis.tamperedProb >= 0.85
-                                    ? 'text-danger'
-                                    : imgAnalysis.tamperedProb >= 0.78
-                                      ? 'text-warning'
-                                      : 'text-success'
-                                }`}
-                              >
-                                {imgAnalysis.tamperedProb >= 0.78
-                                  ? `Tampered: ${(imgAnalysis.tamperedProb * 100).toFixed(1)}%`
-                                  : imgAnalysis.tamperedProb >= 0.5
-                                    ? `Kompresi Ringan: ${(imgAnalysis.tamperedProb * 100).toFixed(1)}%`
-                                    : `Original: ${((1 - imgAnalysis.tamperedProb) * 100).toFixed(1)}%`}
-                              </span>
+                        {imgAnalysis.tamperedProb !== null && (() => {
+                          const effectiveTamperReview = imgAnalysis.missingCameraExif ? 0.60 : 0.78;
+                          return (
+                            <div className="space-y-1 pt-1.5 border-t border-border/50">
+                              <div className="flex justify-between items-center">
+                                <span className="text-text-secondary font-medium">
+                                  2. Indikasi Foto Editan (<code className="font-mono text-[10px]">{imgAnalysis.tpModelLabel}</code>)
+                                </span>
+                                <span
+                                  className={`font-semibold ${
+                                    imgAnalysis.tamperedProb >= 0.85
+                                      ? 'text-danger'
+                                      : imgAnalysis.tamperedProb >= effectiveTamperReview
+                                        ? 'text-warning'
+                                        : 'text-success'
+                                  }`}
+                                >
+                                  {imgAnalysis.tamperedProb >= 0.78
+                                    ? `Tampered: ${(imgAnalysis.tamperedProb * 100).toFixed(1)}%`
+                                    : imgAnalysis.tamperedProb >= effectiveTamperReview
+                                      ? `Indikasi Editan (No EXIF): ${(imgAnalysis.tamperedProb * 100).toFixed(1)}%`
+                                      : imgAnalysis.tamperedProb >= 0.5
+                                        ? `Kompresi Ringan: ${(imgAnalysis.tamperedProb * 100).toFixed(1)}%`
+                                        : `Original: ${((1 - imgAnalysis.tamperedProb) * 100).toFixed(1)}%`}
+                                </span>
+                              </div>
+                              <div className="w-full h-1.5 bg-border rounded-full overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    imgAnalysis.tamperedProb >= 0.85
+                                      ? 'bg-danger'
+                                      : imgAnalysis.tamperedProb >= effectiveTamperReview
+                                        ? 'bg-warning'
+                                        : 'bg-success'
+                                  }`}
+                                  style={{
+                                    width: `${Math.max(4, Math.min(100, Math.round(imgAnalysis.tamperedProb * 100)))}%`,
+                                  }}
+                                />
+                              </div>
+                              <div className="flex justify-between text-[10px] text-text-muted">
+                                <span>Tampered / Edited: {(imgAnalysis.tamperedProb * 100).toFixed(1)}%</span>
+                                <span>Original: {((1 - imgAnalysis.tamperedProb) * 100).toFixed(1)}%</span>
+                              </div>
                             </div>
-                            <div className="w-full h-1.5 bg-border rounded-full overflow-hidden">
-                              <div
-                                className={`h-full rounded-full ${
-                                  imgAnalysis.tamperedProb >= 0.85
-                                    ? 'bg-danger'
-                                    : imgAnalysis.tamperedProb >= 0.78
-                                      ? 'bg-warning'
-                                      : 'bg-success'
-                                }`}
-                                style={{
-                                  width: `${Math.max(4, Math.min(100, Math.round(imgAnalysis.tamperedProb * 100)))}%`,
-                                }}
-                              />
-                            </div>
-                            <div className="flex justify-between text-[10px] text-text-muted">
-                              <span>Tampered / Edited: {(imgAnalysis.tamperedProb * 100).toFixed(1)}%</span>
-                              <span>Original: {((1 - imgAnalysis.tamperedProb) * 100).toFixed(1)}%</span>
-                            </div>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     )}
 
