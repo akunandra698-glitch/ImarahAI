@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { ArrowLeft, MapPin, Calendar, Clock, BrainCircuit, UserCog, History, Save, Eye, ShieldAlert, ShieldCheck, ScanSearch, Trash2 } from 'lucide-react';
+import { ArrowLeft, MapPin, Calendar, Clock, BrainCircuit, UserCog, History, Save, Eye, ShieldAlert, ShieldCheck, ScanSearch, Trash2, Target } from 'lucide-react';
 import { GovLayout } from '../components/layout/GovLayout';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
@@ -10,6 +10,99 @@ import { Select } from '../components/ui/Select';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
 import { formatEnumLabel } from '../utils/formatters';
+
+type EvidenceViewMode = 'ORIGINAL' | 'FORENSIC' | 'DAMAGE';
+
+interface ParsedBoundingBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+interface DamageBoxColorStyle {
+  boxClass: string;
+  pillClass: string;
+  dotClass: string;
+}
+
+const DAMAGE_CONFIDENCE_THRESHOLD = 0.60;
+
+function parseBoundingBox(raw: unknown): ParsedBoundingBox | null {
+  if (!raw) return null;
+  let obj: any = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const x1 = Number(obj.x1);
+  const y1 = Number(obj.y1);
+  const x2 = Number(obj.x2);
+  const y2 = Number(obj.y2);
+  if (![x1, y1, x2, y2].every((v) => Number.isFinite(v))) return null;
+  if (x2 <= x1 || y2 <= y1) return null;
+  return { x1, y1, x2, y2 };
+}
+
+function toBoundingBoxPercent(
+  box: ParsedBoundingBox,
+  naturalWidth: number,
+  naturalHeight: number
+): { left: number; top: number; width: number; height: number } | null {
+  if (!naturalWidth || !naturalHeight || naturalWidth <= 0 || naturalHeight <= 0) {
+    return null;
+  }
+  const clamp = (val: number) => Math.max(0, Math.min(100, val));
+  const left = clamp((box.x1 / naturalWidth) * 100);
+  const top = clamp((box.y1 / naturalHeight) * 100);
+  const rawWidth = clamp(((box.x2 - box.x1) / naturalWidth) * 100);
+  const rawHeight = clamp(((box.y2 - box.y1) / naturalHeight) * 100);
+  const width = Math.min(rawWidth, 100 - left);
+  const height = Math.min(rawHeight, 100 - top);
+  if (width <= 0 || height <= 0) return null;
+  return { left, top, width, height };
+}
+
+function getDamageBoxStyle(className: string): DamageBoxColorStyle {
+  const c = (className || '').toLowerCase();
+  if (c.includes('pothole') || c.includes('hole') || c.includes('buckling') || c.includes('manhole')) {
+    return {
+      boxClass: 'border-rose-500 bg-rose-500/15 shadow-[0_0_0_1px_rgba(244,63,94,0.75)]',
+      pillClass: 'bg-rose-600 text-white',
+      dotClass: 'bg-rose-500',
+    };
+  }
+  if (c.includes('crack') || c.includes('fissure') || c.includes('erosion') || c.includes('spalling') || c.includes('rutting')) {
+    return {
+      boxClass: 'border-amber-500 bg-amber-500/15 shadow-[0_0_0_1px_rgba(245,158,11,0.75)]',
+      pillClass: 'bg-amber-600 text-white',
+      dotClass: 'bg-amber-500',
+    };
+  }
+  if (c.includes('flood') || c.includes('banjir') || c.includes('puddle') || c.includes('water')) {
+    return {
+      boxClass: 'border-sky-500 bg-sky-500/15 shadow-[0_0_0_1px_rgba(14,165,233,0.75)]',
+      pillClass: 'bg-sky-600 text-white',
+      dotClass: 'bg-sky-500',
+    };
+  }
+  if (c.includes('debris') || c.includes('obstacle') || c.includes('rubbish') || c.includes('trash')) {
+    return {
+      boxClass: 'border-violet-500 bg-violet-500/15 shadow-[0_0_0_1px_rgba(139,92,246,0.75)]',
+      pillClass: 'bg-violet-600 text-white',
+      dotClass: 'bg-violet-500',
+    };
+  }
+  return {
+    boxClass: 'border-fuchsia-500 bg-fuchsia-500/15 shadow-[0_0_0_1px_rgba(217,70,239,0.75)]',
+    pillClass: 'bg-fuchsia-600 text-white',
+    dotClass: 'bg-fuchsia-500',
+  };
+}
 
 interface AnomalyRegionItem {
   id: string;
@@ -166,7 +259,8 @@ const ReportDetail: React.FC = () => {
   const [assignee, setAssignee] = useState('');
   const [note, setNote] = useState('');
   const [currentStatus, setCurrentStatus] = useState('');
-  const [showAnalysisOverlay, setShowAnalysisOverlay] = useState(true);
+  const [evidenceViewMode, setEvidenceViewMode] = useState<EvidenceViewMode>('FORENSIC');
+  const [imageDimensions, setImageDimensions] = useState<Record<string, { width: number; height: number }>>({});
   const [clientAnomalyRegions, setClientAnomalyRegions] = useState<AnomalyRegionItem[]>([]);
   const [deleting, setDeleting] = useState(false);
 
@@ -269,10 +363,115 @@ const ReportDetail: React.FC = () => {
     );
   }
 
+  const firstEvVerif = report.evidence?.[0]?.verification;
+  let parsedAuthDetails: any =
+    report.verification?.authenticityDetails || firstEvVerif?.authenticityDetails || null;
+
+  if (
+    !parsedAuthDetails &&
+    typeof firstEvVerif?.contentConsistency === 'string' &&
+    firstEvVerif.contentConsistency.trim().startsWith('{')
+  ) {
+    try {
+      parsedAuthDetails = JSON.parse(firstEvVerif.contentConsistency);
+    } catch {
+      parsedAuthDetails = null;
+    }
+  }
+
   const gateSummary = report.verification?.gateSummary || null;
+  const visualContext: any =
+    gateSummary?.visualContext ||
+    parsedAuthDetails?.visualContext ||
+    report.visualContext ||
+    null;
+
+  const gateReasons: string[] = Array.isArray(gateSummary?.gateReasons)
+    ? gateSummary.gateReasons
+    : Array.isArray(parsedAuthDetails?.gateReasons)
+      ? parsedAuthDetails.gateReasons
+      : [];
+
+  const weakDetections: any[] =
+    Array.isArray(gateSummary?.weakDetections) && gateSummary.weakDetections.length > 0
+      ? gateSummary.weakDetections
+      : Array.isArray(parsedAuthDetails?.weakDetections) && parsedAuthDetails.weakDetections.length > 0
+        ? parsedAuthDetails.weakDetections
+        : [];
+
+  const combinedContextText = [
+    report.aiAnalysis,
+    report.verification?.contentConsistency,
+    visualContext?.status,
+    visualContext?.reason,
+    visualContext?.trigger,
+    ...gateReasons,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const isOutOfContext = Boolean(
+    visualContext?.is_out_of_context ||
+      String(visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT' ||
+      report.outOfContext === true ||
+      report.verification?.contentConsistency === 'OUT_OF_CONTEXT' ||
+      /out[_ ]of[_ ]context|non[- ]infrastruktur|luar konteks|foto tidak relevan|potret|selfie|pemandangan alam|dominasi (orang|wajah|vegetasi|alam)/i.test(
+        combinedContextText
+      )
+  );
+
+  const isAutoRejected =
+    gateSummary?.gateAction === 'AUTO_REJECT' ||
+    parsedAuthDetails?.gateAction === 'AUTO_REJECT' ||
+    report.status === 'REJECTED' ||
+    report.verificationStatus === 'REJECTED';
+
+  const isAutoHeld =
+    !isAutoRejected &&
+    (gateSummary?.gateAction === 'AUTO_HOLD' ||
+      parsedAuthDetails?.gateAction === 'AUTO_HOLD');
+
+  const isContextBlockedOrRejected = isOutOfContext || isAutoRejected;
+
+  const contextBannerBadge =
+    isOutOfContext && isAutoRejected
+      ? 'TIDAK SESUAI KONTEKS (OUT OF CONTEXT) · DITOLAK OTOMATIS'
+      : isOutOfContext
+        ? 'TIDAK SESUAI KONTEKS (OUT OF CONTEXT)'
+        : 'DITOLAK OTOMATIS (AUTO REJECT)';
+
+  const contextShortReason = (() => {
+    if (visualContext?.reason && typeof visualContext.reason === 'string' && visualContext.reason.trim()) {
+      return visualContext.reason.trim();
+    }
+    const matchingContextReason = gateReasons.find((r) =>
+      /konteks|potret|orang|selfie|alam|vegetasi|infrastruktur|tidak relevan/i.test(r)
+    );
+    if (matchingContextReason) return matchingContextReason;
+    if (gateReasons.length > 0) return gateReasons[0];
+    if (gateSummary?.textQuality?.reasons?.[0]) return gateSummary.textQuality.reasons[0];
+    if (isOutOfContext) {
+      if (/potret|selfie|orang|person/i.test(combinedContextText)) {
+        return 'Bukti foto terdeteksi sebagai potret/orang dan tidak menampilkan objek kerusakan infrastruktur yang terkonfirmasi.';
+      }
+      if (/alam|vegetasi|air terjun|hutan|gunung|pemandangan/i.test(combinedContextText)) {
+        return 'Bukti foto terdeteksi sebagai pemandangan alam/non-infrastruktur tanpa objek kerusakan infrastruktur yang terkonfirmasi.';
+      }
+      return 'Bukti foto berada di luar konteks infrastruktur (mis. foto potret/orang, pemandangan alam, atau tidak ada objek infrastruktur yang terkonfirmasi).';
+    }
+    if (report.verification?.contentConsistency === 'LOW_QUALITY') {
+      return 'Deskripsi laporan terlalu singkat, acak, atau tidak bermakna serta tidak mendukung klaim kerusakan infrastruktur.';
+    }
+    return 'Bukti foto atau deskripsi laporan tidak memenuhi syarat verifikasi infrastruktur (tidak ada objek infrastruktur yang terkonfirmasi).';
+  })();
+
+  const additionalGateReasons = gateReasons.filter(
+    (reason) => reason.trim() !== contextShortReason.trim()
+  );
+
   const isGateBlocked =
     Boolean(gateSummary?.blockAutoRouting) ||
-    report.status === 'REJECTED' ||
+    isContextBlockedOrRejected ||
     report.status === 'NEEDS_REVIEW';
 
   let aiRecommendations: string[] = [];
@@ -290,16 +489,8 @@ const ReportDetail: React.FC = () => {
 
   // Build complete, technically transparent Image Analysis breakdown
   const buildImageAnalysis = () => {
-    const evVerif = report.evidence?.[0]?.verification;
-    let details = report.verification?.authenticityDetails || evVerif?.authenticityDetails || null;
-
-    if (!details && typeof evVerif?.contentConsistency === 'string' && evVerif.contentConsistency.trim().startsWith('{')) {
-      try {
-        details = JSON.parse(evVerif.contentConsistency);
-      } catch {
-        details = null;
-      }
-    }
+    const evVerif = firstEvVerif;
+    const details = parsedAuthDetails;
 
     const TAMPER_REVIEW_THRESHOLD = 0.78;
     const TAMPER_CRITICAL_THRESHOLD = 0.85;
@@ -600,6 +791,16 @@ const ReportDetail: React.FC = () => {
 
   const imgAnalysis = buildImageAnalysis();
 
+  const totalConfirmedDamageDetections = (report.evidence || []).reduce((acc: number, ev: any) => {
+    const validCount = (ev.visionDetections || []).filter(
+      (det: any) =>
+        typeof det.confidence === 'number' &&
+        det.confidence >= DAMAGE_CONFIDENCE_THRESHOLD &&
+        Boolean(parseBoundingBox(det.boundingBox ?? det.bounding_box))
+    ).length;
+    return acc + validCount;
+  }, 0);
+
   return (
     <GovLayout
       title={`Detail Laporan: ${report.trackingCode}`}
@@ -683,41 +884,62 @@ const ReportDetail: React.FC = () => {
           </Card>
 
           <Card>
-            <CardHeader className="border-b border-border pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
+            <CardHeader className="border-b border-border pb-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-3 space-y-0">
+              <div className="min-w-0 sm:min-w-[220px] flex-1">
                 <CardTitle>Bukti Visual & Lokalisasi Analisis Citra</CardTitle>
-                <CardDescription className="text-xs mt-0.5">
-                  {imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES'
-                    ? 'Penanda area anomali kompresi/tekstur lokal (ELA) untuk membantu verifikasi editan'
-                    : imgAnalysis.indicatorMode === 'FULL_FRAME_AI'
-                      ? 'Penanda bingkai penuh (Full-Frame AI Indicator) untuk indikasi citra sintetis AI'
-                      : 'Foto bukti laporan terverifikasi'}
+                <CardDescription className="text-xs mt-1">
+                  {evidenceViewMode === 'DAMAGE'
+                    ? 'Kotak pembatas (bounding box) deteksi kerusakan infrastruktur dari model YOLO (>= 60%)'
+                    : evidenceViewMode === 'ORIGINAL'
+                      ? 'Menampilkan foto bukti asli tanpa lapisan overlay analisis'
+                      : imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES'
+                        ? 'Penanda area anomali kompresi/tekstur lokal (ELA) untuk membantu verifikasi editan'
+                        : imgAnalysis.indicatorMode === 'FULL_FRAME_AI'
+                          ? 'Penanda bingkai penuh (Full-Frame AI Indicator) untuk indikasi citra sintetis AI'
+                          : isContextBlockedOrRejected
+                            ? 'Bukti foto teridentifikasi di luar konteks infrastruktur / ditolak otomatis'
+                            : 'Foto bukti laporan terverifikasi'}
                 </CardDescription>
               </div>
               {report.evidence && report.evidence.length > 0 && (
-                <div className="flex items-center gap-1.5 bg-surface-muted p-1 rounded-md border border-border">
+                <div className="inline-flex flex-wrap items-center gap-1 shrink-0 max-w-full self-start sm:self-auto bg-surface-muted p-1 rounded-md border border-border">
                   <button
                     type="button"
-                    onClick={() => setShowAnalysisOverlay(false)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                      !showAnalysisOverlay
-                        ? 'bg-surface text-text-primary shadow-sm border border-border'
-                        : 'text-text-secondary hover:text-text-primary'
+                    onClick={() => setEvidenceViewMode('ORIGINAL')}
+                    className={`inline-flex items-center justify-center gap-1 shrink-0 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
+                      evidenceViewMode === 'ORIGINAL'
+                        ? 'bg-surface text-text-primary shadow-sm border-border'
+                        : 'border-transparent text-text-secondary hover:text-text-primary'
                     }`}
                   >
                     Gambar Asli
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowAnalysisOverlay(true)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium transition-colors flex items-center gap-1 ${
-                      showAnalysisOverlay
-                        ? 'bg-primary text-white shadow-sm'
-                        : 'text-text-secondary hover:text-text-primary'
+                    onClick={() => setEvidenceViewMode('FORENSIC')}
+                    className={`inline-flex items-center justify-center gap-1 shrink-0 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
+                      evidenceViewMode === 'FORENSIC'
+                        ? 'bg-primary text-white shadow-sm border-primary'
+                        : 'border-transparent text-text-secondary hover:text-text-primary'
                     }`}
                   >
-                    <ScanSearch className="w-3.5 h-3.5" />
-                    Penanda Analisis AI
+                    <ScanSearch className="w-3.5 h-3.5 shrink-0" />
+                    <span>Penanda Analisis AI</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEvidenceViewMode('DAMAGE')}
+                    className={`inline-flex items-center justify-center gap-1 shrink-0 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
+                      evidenceViewMode === 'DAMAGE'
+                        ? 'bg-rose-600 text-white shadow-sm border-rose-600'
+                        : 'border-transparent text-text-secondary hover:text-text-primary'
+                    }`}
+                  >
+                    <Target className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Deteksi Kerusakan
+                      {totalConfirmedDamageDetections > 0 ? ` (${totalConfirmedDamageDetections})` : ''}
+                    </span>
                   </button>
                 </div>
               )}
@@ -734,16 +956,53 @@ const ReportDetail: React.FC = () => {
                       const imgUrl = ev.fileUrl.startsWith('http')
                         ? ev.fileUrl
                         : `http://localhost:3000/${ev.fileUrl.replace(/\\/g, '/')}`;
+                      const evKey = String(ev.id || idx);
+                      const dims = imageDimensions[evKey];
+                      const confirmedDamageItems = (ev.visionDetections || [])
+                        .filter(
+                          (det: any) =>
+                            typeof det.confidence === 'number' &&
+                            det.confidence >= DAMAGE_CONFIDENCE_THRESHOLD
+                        )
+                        .map((det: any, dIdx: number) => {
+                          const parsedBox = parseBoundingBox(det.boundingBox ?? det.bounding_box);
+                          const pctBox =
+                            parsedBox && dims
+                              ? toBoundingBoxPercent(parsedBox, dims.width, dims.height)
+                              : null;
+                          return {
+                            key: det.id || `${evKey}-dmg-${dIdx}`,
+                            className: det.class || 'Damage',
+                            confidence: det.confidence as number,
+                            model: det.model || 'YOLO11',
+                            parsedBox,
+                            pctBox,
+                            style: getDamageBoxStyle(det.class || ''),
+                          };
+                        })
+                        .filter((item: any) => Boolean(item.parsedBox));
+
                       return (
-                        <div key={idx} className="space-y-2">
+                        <div key={evKey} className="space-y-2">
                           <div className="relative bg-surface-muted rounded-lg overflow-hidden border border-border flex items-center justify-center">
                             {ev.fileType?.includes('image') || ev.fileUrl?.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
-                              <div className="relative w-full">
+                              <div className="relative inline-block max-w-full">
                                 <img
                                   src={imgUrl}
                                   alt="Bukti Laporan"
                                   crossOrigin="anonymous"
                                   onLoad={(e) => {
+                                    const naturalW = e.currentTarget.naturalWidth;
+                                    const naturalH = e.currentTarget.naturalHeight;
+                                    if (naturalW > 0 && naturalH > 0) {
+                                      setImageDimensions((prev) => {
+                                        const cur = prev[evKey];
+                                        if (cur && cur.width === naturalW && cur.height === naturalH) {
+                                          return prev;
+                                        }
+                                        return { ...prev, [evKey]: { width: naturalW, height: naturalH } };
+                                      });
+                                    }
                                     if (clientAnomalyRegions.length === 0) {
                                       const computed = computeClientCanvasAnomalyRegions(e.currentTarget);
                                       if (computed.length > 0) {
@@ -751,11 +1010,11 @@ const ReportDetail: React.FC = () => {
                                       }
                                     }
                                   }}
-                                  className="object-contain w-full max-h-[540px] mx-auto block"
+                                  className="block max-h-[540px] max-w-full w-auto h-auto"
                                 />
 
-                                {/* Interactive Forensic & AI Overlay */}
-                                {showAnalysisOverlay && (
+                                {/* Mode 2: Interactive Forensic & AI Authenticity Overlay */}
+                                {evidenceViewMode === 'FORENSIC' && (
                                   <div className="absolute inset-0 pointer-events-none">
                                     {/* Case 1: Full-Frame AI Generation Indicator */}
                                     {imgAnalysis.indicatorMode === 'FULL_FRAME_AI' && (
@@ -824,6 +1083,40 @@ const ReportDetail: React.FC = () => {
                                     )}
                                   </div>
                                 )}
+
+                                {/* Mode 3: YOLO Infrastructure Damage Bounding Box Overlay */}
+                                {evidenceViewMode === 'DAMAGE' && (
+                                  <div className="absolute inset-0 pointer-events-none">
+                                    {confirmedDamageItems.length > 0 ? (
+                                      confirmedDamageItems.map((item: any) =>
+                                        item.pctBox ? (
+                                          <div
+                                            key={item.key}
+                                            style={{
+                                              left: `${item.pctBox.left}%`,
+                                              top: `${item.pctBox.top}%`,
+                                              width: `${item.pctBox.width}%`,
+                                              height: `${item.pctBox.height}%`,
+                                            }}
+                                            className={`absolute border-2 rounded-sm transition-all ${item.style.boxClass}`}
+                                          >
+                                            <div
+                                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold leading-none rounded-br shadow whitespace-nowrap ${item.style.pillClass}`}
+                                            >
+                                              <span className="capitalize">{formatEnumLabel(item.className)}</span>
+                                              <span>· {Math.round(item.confidence * 100)}%</span>
+                                            </div>
+                                          </div>
+                                        ) : null
+                                      )
+                                    ) : (
+                                      <div className="absolute top-3 left-3 bg-slate-900/85 text-white text-xs font-medium px-3 py-1.5 rounded-md shadow flex items-center gap-1.5">
+                                        <Target className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                                        <span>Tidak ada kotak kerusakan terkonfirmasi (&gt;= 60%) pada foto ini</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               <div className="flex flex-col items-center justify-center h-full text-text-muted">
@@ -832,8 +1125,54 @@ const ReportDetail: React.FC = () => {
                             )}
                           </div>
 
+                          {/* Legend / summary list below image when DAMAGE mode is active */}
+                          {evidenceViewMode === 'DAMAGE' && (
+                            <div className="rounded-md bg-surface-muted/80 border border-border p-3 text-xs space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-text-primary flex items-center gap-1.5">
+                                  <Target className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                  Legenda Deteksi Kerusakan YOLO ({confirmedDamageItems.length} terkonfirmasi &ge; 60%)
+                                </span>
+                                {dims && (
+                                  <span className="text-[10px] text-text-muted font-mono">
+                                    Resolusi asli: {dims.width}×{dims.height}px
+                                  </span>
+                                )}
+                              </div>
+                              {confirmedDamageItems.length > 0 ? (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  {confirmedDamageItems.map((item: any) => (
+                                    <div
+                                      key={`legend-${item.key}`}
+                                      className="flex items-center justify-between gap-2 bg-surface px-2.5 py-1.5 rounded border border-border"
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${item.style.dotClass}`} />
+                                        <span className="font-medium text-text-primary capitalize truncate">
+                                          {formatEnumLabel(item.className)}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <Badge variant="info" className="text-[10px]">
+                                          {formatEnumLabel(item.model)}
+                                        </Badge>
+                                        <span className="text-[11px] font-semibold text-text-primary">
+                                          {Math.round(item.confidence * 100)}%
+                                        </span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-text-secondary leading-snug">
+                                  Tidak ada objek kerusakan dengan kotak pembatas terkonfirmasi (&ge; 60%) pada bukti visual ini.
+                                </p>
+                              )}
+                            </div>
+                          )}
+
                           {/* Technical explanation banner below evidence image */}
-                          {showAnalysisOverlay && imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES' && (
+                          {evidenceViewMode === 'FORENSIC' && imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES' && (
                             <div className="rounded-md bg-amber-500/10 border border-amber-500/30 p-3 text-xs text-text-primary space-y-1.5">
                               <div className="font-semibold flex items-center gap-1.5 text-amber-800 dark:text-amber-300">
                                 <ShieldAlert className="w-4 h-4 shrink-0" />
@@ -878,15 +1217,22 @@ const ReportDetail: React.FC = () => {
           <Card className="border-primary/30 shadow-md relative overflow-hidden">
             <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-primary to-accent"></div>
             <CardHeader className="pb-3 border-b border-border/50 bg-primary/5">
-              <div className="flex items-center gap-2 mb-1">
-                <BrainCircuit className="w-5 h-5 text-primary" />
-                <CardTitle className="text-base text-primary">Analisis AI Imarah</CardTitle>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-2">
+                  <BrainCircuit className="w-5 h-5 text-primary" />
+                  <CardTitle className="text-base text-primary">Analisis AI Imarah</CardTitle>
+                </div>
+                {isContextBlockedOrRejected && (
+                  <Badge variant="danger" className="text-[10px] font-bold">
+                    {isOutOfContext ? 'OUT OF CONTEXT' : 'REJECTED'}
+                  </Badge>
+                )}
               </div>
               <CardDescription className="text-xs">
                 Confidence Score:{' '}
                 <span
                   className={`font-bold ${
-                    gateSummary?.visualContext?.is_out_of_context ||
+                    isContextBlockedOrRejected ||
                     (typeof report.aiConfidence === 'number' && report.aiConfidence < 60)
                       ? 'text-danger'
                       : 'text-success'
@@ -900,34 +1246,48 @@ const ReportDetail: React.FC = () => {
               </CardDescription>
             </CardHeader>
             <CardContent className="pt-4 space-y-4">
-              {gateSummary && gateSummary.gateAction && gateSummary.gateAction !== 'ALLOW' && (
-                <div
-                  className={`rounded-md p-3 text-xs border space-y-1.5 ${
-                    gateSummary.gateAction === 'AUTO_REJECT'
-                      ? 'bg-danger/10 border-danger/40 text-danger'
-                      : 'bg-amber-50 border-amber-300 text-amber-900'
-                  }`}
-                >
-                  <div className="font-bold flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 shrink-0" />
-                    <span>
-                      {gateSummary.gateAction === 'AUTO_REJECT'
-                        ? 'GATE AUTO-REJECT — Laporan Ditolak Otomatis'
-                        : 'GATE AUTO-HOLD — Ditahan di NEEDS REVIEW'}
-                    </span>
+              {isContextBlockedOrRejected ? (
+                <div className="rounded-md p-3 text-xs border bg-danger/10 border-danger/40 text-danger space-y-2">
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="font-bold tracking-wide leading-snug">
+                        {contextBannerBadge}
+                      </div>
+                      <p className="text-[11px] leading-snug text-danger/95">
+                        {contextShortReason}
+                      </p>
+                    </div>
                   </div>
-                  <p className="text-[11px] leading-snug opacity-90">
-                    Promosi risiko ke MEDIUM/HIGH dan routing penanganan instansi dinonaktifkan otomatis.
-                  </p>
-                  {Array.isArray(gateSummary.gateReasons) && gateSummary.gateReasons.length > 0 && (
+                  <div className="bg-danger/10 border border-danger/25 rounded px-2.5 py-1.5 text-[11px] font-semibold leading-snug">
+                    Laporan tidak diproses sebagai insiden aktif — promosi risiko ke MEDIUM/HIGH dan routing penanganan instansi dinonaktifkan otomatis.
+                  </div>
+                  {additionalGateReasons.length > 0 && (
                     <ul className="list-disc pl-4 space-y-0.5 text-[11px] leading-snug">
-                      {gateSummary.gateReasons.map((reason: string, rIdx: number) => (
+                      {additionalGateReasons.map((reason: string, rIdx: number) => (
                         <li key={rIdx}>{reason}</li>
                       ))}
                     </ul>
                   )}
                 </div>
-              )}
+              ) : isAutoHeld ? (
+                <div className="rounded-md p-3 text-xs border space-y-1.5 bg-amber-50 border-amber-300 text-amber-900">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 shrink-0" />
+                    <span>GATE AUTO HOLD — Ditahan di NEEDS REVIEW</span>
+                  </div>
+                  <p className="text-[11px] leading-snug opacity-90">
+                    Promosi risiko ke MEDIUM/HIGH dan routing penanganan instansi dinonaktifkan otomatis hingga diverifikasi petugas.
+                  </p>
+                  {gateReasons.length > 0 && (
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] leading-snug">
+                      {gateReasons.map((reason: string, rIdx: number) => (
+                        <li key={rIdx}>{reason}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : null}
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="bg-surface p-3 rounded-md border border-border/50">
@@ -979,24 +1339,31 @@ const ReportDetail: React.FC = () => {
                 ) : (
                   <div
                     className={`text-xs font-semibold p-2.5 rounded border ${
-                      report.status === 'REJECTED'
+                      isContextBlockedOrRejected
                         ? 'bg-danger/10 text-danger border-danger/30'
                         : 'bg-amber-50 text-amber-900 border-amber-300'
                     }`}
                   >
-                    {report.status === 'REJECTED'
-                      ? 'Tidak dirutekan — Laporan ditolak otomatis oleh gate verifikasi'
+                    {isContextBlockedOrRejected
+                      ? 'Tidak dirutekan — Laporan tidak sesuai konteks / ditolak otomatis dan tidak diproses sebagai insiden aktif'
                       : 'Routing otomatis ditahan — Menunggu tinjauan manual petugas'}
                   </div>
                 )}
               </div>
 
-              {gateSummary?.visualContext?.is_out_of_context && (
+              {isOutOfContext && (
                 <div className="mt-3 pt-3 border-t border-border/50">
-                  <p className="text-[10px] uppercase font-bold text-danger mb-1.5">Filter Konteks Visual (Non-Infrastruktur)</p>
-                  <div className="bg-danger/10 border border-danger/30 rounded p-2.5 text-xs text-danger leading-snug">
-                    {gateSummary.visualContext.reason ||
-                      'Foto terdeteksi berada di luar konteks infrastruktur (potret/orang/objek non-infrastruktur/pemandangan alam).'}
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <p className="text-[10px] uppercase font-bold text-danger">
+                      Filter Konteks Visual (Non-Infrastruktur)
+                    </p>
+                    <Badge variant="danger" className="text-[10px]">OUT OF CONTEXT</Badge>
+                  </div>
+                  <div className="bg-danger/10 border border-danger/30 rounded p-2.5 text-xs text-danger leading-snug space-y-1">
+                    <p>{contextShortReason}</p>
+                    <p className="text-[11px] font-medium opacity-90">
+                      Status konteks: bukan bukti kerusakan infrastruktur — laporan tidak diproses sebagai insiden aktif.
+                    </p>
                   </div>
                 </div>
               )}
@@ -1022,17 +1389,47 @@ const ReportDetail: React.FC = () => {
                 </div>
               )}
 
-              {Array.isArray(gateSummary?.weakDetections) && gateSummary.weakDetections.length > 0 && (
+              {weakDetections.length > 0 && (
                 <div className="mt-3 pt-3 border-t border-border/50">
-                  <p className="text-[10px] uppercase font-bold text-amber-800 mb-1.5">
+                  <p
+                    className={`text-[10px] uppercase font-bold mb-1.5 ${
+                      isContextBlockedOrRejected ? 'text-danger' : 'text-amber-800'
+                    }`}
+                  >
                     Kandidat Deteksi Lemah (&lt; 60% — Tidak Diklaim Otomatis)
                   </p>
+                  {isContextBlockedOrRejected && (
+                    <div className="mb-2 rounded border border-danger/30 bg-danger/10 px-2.5 py-2 text-[11px] text-danger leading-snug">
+                      <strong>Catatan:</strong> Karena foto sudah teridentifikasi{' '}
+                      {isOutOfContext ? 'tidak sesuai konteks infrastruktur' : 'ditolak otomatis'}, seluruh kandidat
+                      deteksi di bawah 60% berikut bersifat <strong>noise / non-infrastruktur</strong> dan{' '}
+                      <strong>bukan kerusakan valid</strong>.
+                    </div>
+                  )}
                   <div className="space-y-1.5">
-                    {gateSummary.weakDetections.map((det: any, idx: number) => (
-                      <div key={`weak-${idx}`} className="flex justify-between items-center bg-amber-50 p-2 rounded border border-amber-200 text-xs">
-                        <span className="font-medium text-amber-900 capitalize">{formatEnumLabel(det.class)}</span>
-                        <span className="text-[10px] font-semibold text-amber-800">
-                          Conf: {(Number(det.confidence) * 100).toFixed(0)}% (Di bawah 60%)
+                    {weakDetections.map((det: any, idx: number) => (
+                      <div
+                        key={`weak-${idx}`}
+                        className={`flex justify-between items-center p-2 rounded border text-xs ${
+                          isContextBlockedOrRejected
+                            ? 'bg-danger/5 border-danger/25 text-text-secondary'
+                            : 'bg-amber-50 border-amber-200'
+                        }`}
+                      >
+                        <span
+                          className={`font-medium capitalize ${
+                            isContextBlockedOrRejected ? 'text-text-secondary line-through decoration-danger/60' : 'text-amber-900'
+                          }`}
+                        >
+                          {formatEnumLabel(det.class)}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold ${
+                            isContextBlockedOrRejected ? 'text-danger' : 'text-amber-800'
+                          }`}
+                        >
+                          Conf: {(Number(det.confidence) * 100).toFixed(0)}%{' '}
+                          {isContextBlockedOrRejected ? '(Noise · Bukan Kerusakan Valid)' : '(Di bawah 60%)'}
                         </span>
                       </div>
                     ))}
@@ -1047,12 +1444,31 @@ const ReportDetail: React.FC = () => {
             <Card className="border-accent/30 shadow-sm relative overflow-hidden">
               <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-accent to-primary"></div>
               <CardHeader className="pb-3 border-b border-border/50 bg-accent/5">
-                <CardTitle className="text-base flex items-center gap-2 text-accent">
-                  Mesin Verifikasi Otomatis
-                </CardTitle>
+                <div className="flex items-center justify-between gap-2">
+                  <CardTitle className="text-base flex items-center gap-2 text-accent">
+                    Mesin Verifikasi Otomatis
+                  </CardTitle>
+                  {isContextBlockedOrRejected && (
+                    <Badge variant="danger" className="text-[10px] font-bold">
+                      {isOutOfContext ? 'OUT OF CONTEXT' : 'DITOLAK OTOMATIS'}
+                    </Badge>
+                  )}
+                </div>
                 <CardDescription className="text-xs">Hasil screening integritas laporan</CardDescription>
               </CardHeader>
               <CardContent className="pt-4 space-y-3">
+                {isContextBlockedOrRejected && (
+                  <div className="rounded-md p-2.5 text-xs border bg-danger/10 border-danger/40 text-danger space-y-1.5">
+                    <div className="font-bold flex items-start gap-1.5 leading-snug">
+                      <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{contextBannerBadge}</span>
+                    </div>
+                    <p className="text-[11px] leading-snug text-danger/95">{contextShortReason}</p>
+                    <p className="text-[11px] font-semibold leading-snug">
+                      Laporan diblokir otomatis dan tidak diproses sebagai insiden aktif.
+                    </p>
+                  </div>
+                )}
                 <div className="flex justify-between items-center text-sm border-b border-border pb-2">
                   <span className="text-text-muted">Kualitas Bukti</span>
                   <Badge variant={report.verification.evidenceQuality === 'HIGH' ? 'success' : report.verification.evidenceQuality === 'MEDIUM' ? 'warning' : 'danger'}>
@@ -1104,8 +1520,12 @@ const ReportDetail: React.FC = () => {
                   )}
                   {report.verification.contentConsistency === 'OUT_OF_CONTEXT' && (
                     <p className="text-[11px] text-danger bg-danger/10 border border-danger/30 rounded px-2 py-1 leading-snug">
-                      {gateSummary?.visualContext?.reason ||
-                        'Foto atau deskripsi berada di luar konteks infrastruktur (mis. potret/orang, objek non-infrastruktur, atau pemandangan alam).'}
+                      {contextShortReason}
+                    </p>
+                  )}
+                  {isOutOfContext && report.verification.contentConsistency !== 'OUT_OF_CONTEXT' && (
+                    <p className="text-[11px] text-danger bg-danger/10 border border-danger/30 rounded px-2 py-1 leading-snug">
+                      <strong>Out of Context:</strong> {contextShortReason}
                     </p>
                   )}
                   {report.verification.contentConsistency === 'LOW_QUALITY' && (
@@ -1320,11 +1740,13 @@ const ReportDetail: React.FC = () => {
                           </span>
                           <button
                             type="button"
-                            onClick={() => setShowAnalysisOverlay(!showAnalysisOverlay)}
+                            onClick={() =>
+                              setEvidenceViewMode(evidenceViewMode === 'FORENSIC' ? 'ORIGINAL' : 'FORENSIC')
+                            }
                             className="text-[11px] text-primary hover:underline font-semibold flex items-center gap-1"
                           >
                             <Eye className="w-3 h-3" />
-                            {showAnalysisOverlay ? 'Sembunyikan Penanda' : 'Lihat Penanda di Foto'}
+                            {evidenceViewMode === 'FORENSIC' ? 'Sembunyikan Penanda' : 'Lihat Penanda di Foto'}
                           </button>
                         </div>
                         {imgAnalysis.anomalyRegions.map((reg, rIdx) => (
@@ -1355,11 +1777,13 @@ const ReportDetail: React.FC = () => {
                         </span>
                         <button
                           type="button"
-                          onClick={() => setShowAnalysisOverlay(!showAnalysisOverlay)}
+                          onClick={() =>
+                            setEvidenceViewMode(evidenceViewMode === 'FORENSIC' ? 'ORIGINAL' : 'FORENSIC')
+                          }
                           className="text-[11px] text-primary hover:underline font-semibold flex items-center gap-1"
                         >
                           <Eye className="w-3 h-3" />
-                          {showAnalysisOverlay ? 'Sembunyikan Bingkai' : 'Tampilkan Bingkai'}
+                          {evidenceViewMode === 'FORENSIC' ? 'Sembunyikan Bingkai' : 'Tampilkan Bingkai'}
                         </button>
                       </div>
                     )}
