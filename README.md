@@ -15,6 +15,7 @@ ImarahAI menerapkan *pipeline* verifikasi berlapis untuk menyaring laporan warga
    - **Negative Context Filter (`OUT_OF_CONTEXT`):** Menggunakan model COCO (`yolo11n.pt`) serta analisis komposisi langit/vegetasi untuk mendeteksi foto di luar konteks infrastruktur (potret/selfie close-up, objek dalam ruangan/hewan/makanan, atau pemandangan alam tanpa bukti kerusakan kuat) dan menekan deteksi *false positive*.
    - **AI Image Authenticity & EXIF/C2PA Forensics:** Memeriksa metadata kamera asli (`Make`, `Model`, `DateTimeOriginal`, `ExposureTime`, `FNumber`), jejak generator AI/C2PA (`AI_METADATA_DETECTED`), klasifikasi citra AI-vs-Real (Hugging Face `umm-maybe/AI-image-detector` dengan *fallback* `v2-ai-vs-real-gpu`), deteksi manipulasi/editan (`v4-casia-infra-ft-gpu`, zona review `0.78–0.84` dan ambang kritis `>= 0.85`), serta lokalisasi area anomali kompresi *Error Level Analysis* (ELA grid 8×8).
    - File foto `<= 5 MB` dikirim utuh dari browser tanpa kompresi `<canvas>` otomatis agar metadata EXIF/C2PA asli tetap terjaga; foto tanpa EXIF ditandai `MISSING_CAMERA_EXIF` (*Unverified Source*).
+   - **Pratinjau Bukti Visual 3 Mode (Detail Laporan & Verifikasi):** Pada halaman detail laporan (`frontend/src/pages/ReportDetail.tsx`), pratinjau bukti visual menyediakan 3 mode tampilan: **"Gambar Asli"** (foto bersih tanpa overlay), **"Penanda Analisis AI"** (overlay forensik AI/ELA/EXIF), dan **"Deteksi Kerusakan"** (kotak pembatas/*bounding box* deteksi YOLO).
 3. **Validasi Kualitas Teks & Gate Penahanan/Penolakan Otomatis (`backend/src/services/contentValidation.ts` & `ai-worker/src/validation/contentValidator.ts`):**
    - Mengevaluasi kualitas deskripsi laporan untuk menyaring teks terlalu pendek, placeholder uji coba, teks acak/*gibberish*, maupun topik di luar konteks infrastruktur (`LOW_QUALITY` / `SEMANTIC_MISMATCH`).
    - **Auto-Reject Gate (`REJECTED`):** Menolak otomatis laporan dengan bukti visual `OUT_OF_CONTEXT`, teks tidak bermakna disertai deteksi `< 60%`, atau `Unverified Source` (tanpa EXIF) disertai deteksi rendah dan konsistensi konten buruk — tanpa promosi risiko `MEDIUM`/`HIGH`, tanpa pembuatan insiden aktif, dan tanpa *smart routing*.
@@ -72,9 +73,14 @@ Salin template `.env.example` dan buat file environment pada `backend/.env` sert
   ```env
   INTERNAL_API_KEY=ganti_dengan_kunci_internal_worker
   ```
-- *(Opsional — PostgreSQL + PostGIS via Docker)*:
+- *(Opsional — Layanan Docker Compose Stack `imarahai`: PostgreSQL/PostGIS & MinIO)*:
+  Gunakan file `SYSTEM\configuration\docker-compose.yml` dengan flag `-p imarahai` untuk menjalankan atau menghentikan stack `imarahai` (PostgreSQL/PostGIS dan MinIO):
   ```bash
-  docker compose -f SYSTEM/configuration/docker-compose.yml up -d
+  # Menjalankan layanan stack imarahai
+  docker compose -p imarahai -f SYSTEM\configuration\docker-compose.yml up -d
+
+  # Menghentikan layanan stack imarahai
+  docker compose -p imarahai -f SYSTEM\configuration\docker-compose.yml down
   ```
   *(Secara default pengembangan lokal di `backend/prisma/schema.prisma` menggunakan SQLite `file:./dev.db`. Apabila memakai PostgreSQL, sesuaikan `provider` dan `DATABASE_URL` pada `backend/prisma/schema.prisma` serta `backend/.env`.)*
 
