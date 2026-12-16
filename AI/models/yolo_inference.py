@@ -790,10 +790,12 @@ def _compute_nature_scene_metrics(image_path: str) -> dict:
             b = arr[:, :, 2]
 
             sky_mask = (b > 115.0) & (b > r + 20.0) & (b > g + 5.0)
-            veg_mask = (g > 72.0) & (g > r + 12.0) & (g > b + 12.0)
+            # Deteksi vegetasi hijau alami (hutan, dedaunan, semak, rumput, termasuk area teduh)
+            veg_mask = (g > 60.0) & (g > r + 8.0) & (g > b + 8.0)
             cmax = np.maximum(np.maximum(r, g), b)
             cmin = np.minimum(np.minimum(r, g), b)
             cmean = (r + g + b) / 3.0
+            # Permukaan aspal/beton netral (buih air terjun terang > 205 tidak ikut dihitung)
             neutral_surface_mask = ((cmax - cmin) < 28.0) & (cmean >= 35.0) & (cmean <= 205.0)
 
             total = float(arr.shape[0] * arr.shape[1])
@@ -807,11 +809,130 @@ def _compute_nature_scene_metrics(image_path: str) -> dict:
         return {"sky_ratio": 0.0, "vegetation_ratio": 0.0, "neutral_surface_ratio": 0.0}
 
 
+def evaluate_negative_context_signals(
+    max_person_ratio: float,
+    total_person_ratio: float,
+    non_infra_ratio: float,
+    non_infra_labels: list,
+    negative_objects: list,
+    nature: dict,
+    max_damage_conf: float,
+    confirmed_count: int,
+    claim_min_conf: float,
+) -> dict:
+    """
+    Mengevaluasi sinyal konteks negatif/non-infrastruktur dari deteksi COCO & metrik alam.
+    """
+    sky_ratio = float(nature.get("sky_ratio", 0.0))
+    vegetation_ratio = float(nature.get("vegetation_ratio", 0.0))
+    neutral_surface_ratio = float(nature.get("neutral_surface_ratio", 0.0))
+    sky_veg_ratio = round(sky_ratio + vegetation_ratio, 4)
+
+    # 1. Dominasi orang / potret / selfie tanpa deteksi kerusakan sangat kuat (< 0.72)
+    if (max_person_ratio >= 0.14 or total_person_ratio >= 0.20) and max_damage_conf < 0.72:
+        pct = round(max(max_person_ratio, total_person_ratio) * 100)
+        return {
+            "status": "OUT_OF_CONTEXT",
+            "is_out_of_context": True,
+            "reason": (
+                f"Foto didominasi objek orang/potret/selfie ({pct}% area citra) tanpa bukti kerusakan "
+                f"infrastruktur yang kuat (confidence kerusakan maks. {round(max_damage_conf * 100)}%)."
+            ),
+            "negative_objects": negative_objects,
+            "max_damage_confidence": round(max_damage_conf, 4),
+            "confirmed_damage_count": 0,
+            "claim_min_confidence": claim_min_conf,
+            "max_person_ratio": round(max_person_ratio, 4),
+            "vegetation_ratio": round(vegetation_ratio, 4),
+            "sky_vegetation_ratio": sky_veg_ratio,
+        }
+
+    # 2. Kombinasi potret orang + latar alam/vegetasi (mis. foto di air terjun/hutan/pegunungan)
+    if max_person_ratio >= 0.08 and vegetation_ratio >= 0.35 and max_damage_conf < 0.72:
+        return {
+            "status": "OUT_OF_CONTEXT",
+            "is_out_of_context": True,
+            "reason": (
+                f"Foto terdeteksi sebagai potret berlatar alam/vegetasi "
+                f"(orang {round(max_person_ratio * 100)}%, vegetasi {round(vegetation_ratio * 100)}%) "
+                f"tanpa bukti kerusakan infrastruktur yang kuat (maks. {round(max_damage_conf * 100)}%)."
+            ),
+            "negative_objects": negative_objects,
+            "max_damage_confidence": round(max_damage_conf, 4),
+            "confirmed_damage_count": 0,
+            "claim_min_confidence": claim_min_conf,
+            "max_person_ratio": round(max_person_ratio, 4),
+            "vegetation_ratio": round(vegetation_ratio, 4),
+            "sky_vegetation_ratio": sky_veg_ratio,
+        }
+
+    # 3. Dominasi objek non-infrastruktur (indoor, hewan, makanan, layar/elektronik)
+    if (non_infra_ratio >= 0.12 or len(non_infra_labels) >= 2) and max_damage_conf < 0.72:
+        labels_str = ", ".join(non_infra_labels[:4])
+        return {
+            "status": "OUT_OF_CONTEXT",
+            "is_out_of_context": True,
+            "reason": (
+                f"Foto didominasi objek non-infrastruktur ({labels_str}) di luar konteks laporan "
+                f"fasilitas/jalan (confidence kerusakan maks. {round(max_damage_conf * 100)}%)."
+            ),
+            "negative_objects": negative_objects,
+            "max_damage_confidence": round(max_damage_conf, 4),
+            "confirmed_damage_count": 0,
+            "claim_min_confidence": claim_min_conf,
+        }
+
+    # 4. Pemandangan alam / air terjun / hutan / pegunungan tanpa deteksi >= claim_min_conf
+    # Longgarkan ambang neutral_surface_ratio menjadi < 0.35 saat vegetation_ratio >= 0.35
+    # agar buih air terjun atau batu basah tidak dianggap permukaan jalan aspal.
+    neutral_limit = 0.35 if vegetation_ratio >= 0.35 else 0.18
+    if max_damage_conf < claim_min_conf and sky_veg_ratio >= 0.50 and neutral_surface_ratio < neutral_limit:
+        return {
+            "status": "OUT_OF_CONTEXT",
+            "is_out_of_context": True,
+            "reason": (
+                f"Foto didominasi pemandangan alam/vegetasi/langit ({round(sky_veg_ratio * 100)}% area citra, "
+                f"vegetasi {round(vegetation_ratio * 100)}%) tanpa objek kerusakan infrastruktur di atas ambang "
+                f"{round(claim_min_conf * 100)}%."
+            ),
+            "negative_objects": negative_objects,
+            "max_damage_confidence": round(max_damage_conf, 4),
+            "confirmed_damage_count": 0,
+            "claim_min_confidence": claim_min_conf,
+            "vegetation_ratio": round(vegetation_ratio, 4),
+            "sky_vegetation_ratio": sky_veg_ratio,
+        }
+
+    if confirmed_count > 0:
+        return {
+            "status": "INFRASTRUCTURE_CONFIRMED",
+            "is_out_of_context": False,
+            "reason": f"Terdeteksi {confirmed_count} objek kerusakan infrastruktur dengan confidence >= {round(claim_min_conf * 100)}%.",
+            "negative_objects": negative_objects,
+            "max_damage_confidence": round(max_damage_conf, 4),
+            "confirmed_damage_count": confirmed_count,
+            "claim_min_confidence": claim_min_conf,
+        }
+
+    return {
+        "status": "LOW_RELEVANCE",
+        "is_out_of_context": False,
+        "reason": (
+            f"Tidak ditemukan deteksi kerusakan infrastruktur yang mencapai ambang minimum {round(claim_min_conf * 100)}% "
+            f"(skor tertinggi hanya {round(max_damage_conf * 100)}%)."
+        ),
+        "negative_objects": negative_objects,
+        "max_damage_confidence": round(max_damage_conf, 4),
+        "confirmed_damage_count": 0,
+        "claim_min_confidence": claim_min_conf,
+    }
+
+
 def run_negative_context_check(image_path: str, raw_detections: list, category: str = "") -> dict:
     """
     Memeriksa apakah citra didominasi konteks negatif / non-infrastruktur
-    (seperti foto selfie/potret orang close-up, objek dalam ruangan/hewan/makanan,
-    atau pemandangan alam tanpa bukti kerusakan infrastruktur yang kuat).
+    (seperti foto selfie/potret orang, potret berlatar alam, objek dalam ruangan/hewan/makanan,
+    atau pemandangan alam/air terjun/hutan tanpa bukti kerusakan infrastruktur yang kuat).
     """
     claim_min_conf = get_damage_claim_min_confidence()
     max_damage_conf = max((float(d.get("confidence", 0.0)) for d in raw_detections), default=0.0)
@@ -863,7 +984,7 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
                     if cls_name == "person":
                         max_person_ratio = max(max_person_ratio, area_ratio)
                         total_person_ratio = min(1.0, total_person_ratio + area_ratio)
-                        if area_ratio >= 0.15:
+                        if area_ratio >= 0.08:
                             negative_objects.append({
                                 "class": "person",
                                 "confidence": round(conf, 4),
@@ -881,79 +1002,18 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
         except Exception as e:
             log_err(f"COCO negative context filter warning: {e}")
 
-    # 1. Dominasi orang / potret / selfie close-up tanpa deteksi kerusakan sangat kuat (< 0.72)
-    if (max_person_ratio >= 0.25 or total_person_ratio >= 0.35) and max_damage_conf < 0.72:
-        pct = round(max(max_person_ratio, total_person_ratio) * 100)
-        return {
-            "status": "OUT_OF_CONTEXT",
-            "is_out_of_context": True,
-            "reason": (
-                f"Foto didominasi objek orang/potret/selfie ({pct}% area citra) tanpa bukti kerusakan "
-                f"infrastruktur yang kuat (confidence kerusakan maks. {round(max_damage_conf * 100)}%)."
-            ),
-            "negative_objects": negative_objects,
-            "max_damage_confidence": round(max_damage_conf, 4),
-            "confirmed_damage_count": 0,
-            "claim_min_confidence": claim_min_conf,
-        }
-
-    # 2. Dominasi objek non-infrastruktur (indoor, hewan, makanan, layar/elektronik)
-    if (non_infra_ratio >= 0.12 or len(non_infra_labels) >= 2) and max_damage_conf < 0.72:
-        labels_str = ", ".join(non_infra_labels[:4])
-        return {
-            "status": "OUT_OF_CONTEXT",
-            "is_out_of_context": True,
-            "reason": (
-                f"Foto didominasi objek non-infrastruktur ({labels_str}) di luar konteks laporan "
-                f"fasilitas/jalan (confidence kerusakan maks. {round(max_damage_conf * 100)}%)."
-            ),
-            "negative_objects": negative_objects,
-            "max_damage_confidence": round(max_damage_conf, 4),
-            "confirmed_damage_count": 0,
-            "claim_min_confidence": claim_min_conf,
-        }
-
-    # 3. Pemandangan alam / langit & vegetasi dominan tanpa permukaan infrastruktur & tanpa deteksi >= 0.60
     nature = _compute_nature_scene_metrics(image_path)
-    sky_veg_ratio = nature["sky_ratio"] + nature["vegetation_ratio"]
-    if max_damage_conf < claim_min_conf and sky_veg_ratio >= 0.65 and nature["neutral_surface_ratio"] < 0.18:
-        return {
-            "status": "OUT_OF_CONTEXT",
-            "is_out_of_context": True,
-            "reason": (
-                f"Foto didominasi pemandangan alam/vegetasi/langit ({round(sky_veg_ratio * 100)}% area citra) "
-                f"tanpa objek kerusakan infrastruktur di atas ambang {round(claim_min_conf * 100)}%."
-            ),
-            "negative_objects": negative_objects,
-            "max_damage_confidence": round(max_damage_conf, 4),
-            "confirmed_damage_count": 0,
-            "claim_min_confidence": claim_min_conf,
-            "sky_vegetation_ratio": round(sky_veg_ratio, 4),
-        }
-
-    if confirmed_count > 0:
-        return {
-            "status": "INFRASTRUCTURE_CONFIRMED",
-            "is_out_of_context": False,
-            "reason": f"Terdeteksi {confirmed_count} objek kerusakan infrastruktur dengan confidence >= {round(claim_min_conf * 100)}%.",
-            "negative_objects": negative_objects,
-            "max_damage_confidence": round(max_damage_conf, 4),
-            "confirmed_damage_count": confirmed_count,
-            "claim_min_confidence": claim_min_conf,
-        }
-
-    return {
-        "status": "LOW_RELEVANCE",
-        "is_out_of_context": False,
-        "reason": (
-            f"Tidak ditemukan deteksi kerusakan infrastruktur yang mencapai ambang minimum {round(claim_min_conf * 100)}% "
-            f"(skor tertinggi hanya {round(max_damage_conf * 100)}%)."
-        ),
-        "negative_objects": negative_objects,
-        "max_damage_confidence": round(max_damage_conf, 4),
-        "confirmed_damage_count": 0,
-        "claim_min_confidence": claim_min_conf,
-    }
+    return evaluate_negative_context_signals(
+        max_person_ratio=max_person_ratio,
+        total_person_ratio=total_person_ratio,
+        non_infra_ratio=non_infra_ratio,
+        non_infra_labels=non_infra_labels,
+        negative_objects=negative_objects,
+        nature=nature,
+        max_damage_conf=max_damage_conf,
+        confirmed_count=confirmed_count,
+        claim_min_conf=claim_min_conf,
+    )
 
 
 def _compute_iou(box_a: dict, box_b: dict) -> float:

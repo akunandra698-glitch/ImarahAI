@@ -100,9 +100,13 @@ const DashboardMap: React.FC = () => {
                 <label className="text-xs font-medium text-text-secondary">Status</label>
                 <Select className="h-8 text-xs" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
                   <option value="">Semua Status</option>
-                  <option value="Baru">Baru</option>
-                  <option value="Sedang Ditangani">Sedang Ditangani</option>
-                  <option value="Selesai">Selesai</option>
+                  <option value="CREATED">Baru (CREATED)</option>
+                  <option value="VERIFICATION_REQUIRED">Perlu Verifikasi (VERIFICATION REQUIRED)</option>
+                  <option value="NEEDS_REVIEW">Perlu Tinjauan (NEEDS REVIEW)</option>
+                  <option value="IN_PROGRESS">Sedang Ditangani (IN PROGRESS)</option>
+                  <option value="RESOLVED">Selesai (RESOLVED)</option>
+                  <option value="CLOSED">Ditutup (CLOSED)</option>
+                  <option value="REJECTED">Ditolak (REJECTED)</option>
                 </Select>
               </div>
               <div className="space-y-1.5">

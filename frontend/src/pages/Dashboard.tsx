@@ -370,9 +370,11 @@ const Dashboard: React.FC = () => {
                   <option value="">Semua Status</option>
                   <option value="CREATED">Baru (CREATED)</option>
                   <option value="VERIFICATION_REQUIRED">Perlu Verifikasi (VERIFICATION REQUIRED)</option>
+                  <option value="NEEDS_REVIEW">Perlu Tinjauan (NEEDS REVIEW)</option>
                   <option value="IN_PROGRESS">Sedang Ditangani (IN PROGRESS)</option>
                   <option value="RESOLVED">Selesai (RESOLVED)</option>
                   <option value="CLOSED">Ditutup (CLOSED)</option>
+                  <option value="REJECTED">Ditolak (REJECTED)</option>
                 </select>
                 
                 <select 

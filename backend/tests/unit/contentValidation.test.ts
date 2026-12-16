@@ -126,4 +126,34 @@ describe('Backend Content Validation & Verification Gate', () => {
     expect(decision.targetReportStatus).toBe('VERIFICATION_REQUIRED');
     expect(decision.targetVerificationStatus).toBe('AI_SCREENED');
   });
+
+  it('auto-rejects portrait + vegetation background (max_person_ratio ~0.18, vegetation_ratio ~0.48) even with "Jalan rusak"', () => {
+    const decision = evaluateVerificationGate({
+      description: 'Jalan rusak',
+      category: 'ROAD',
+      locationConsistency: 'CONSISTENT',
+      overallAiAssessment: 'LIKELY_AUTHENTIC',
+      hasAiMetadata: false,
+      hasCameraExif: true,
+      missingCameraExif: false,
+      maxVisionConfidence: 0.48,
+      confirmedDamageCount: 0,
+      visualContext: {
+        status: 'OUT_OF_CONTEXT',
+        is_out_of_context: true,
+        reason:
+          'Foto didominasi objek orang/potret/selfie (18% area citra) dan latar vegetasi (48%) tanpa bukti kerusakan infrastruktur yang kuat.',
+        negative_objects: [{ class: 'person', confidence: 0.87, area_ratio: 0.18 }],
+        max_damage_confidence: 0.48,
+        confirmed_damage_count: 0,
+      },
+    });
+
+    expect(decision.contentConsistency).toBe('OUT_OF_CONTEXT');
+    expect(decision.gateAction).toBe('AUTO_REJECT');
+    expect(decision.blockAutoRouting).toBe(true);
+    expect(decision.blockMediumHighRisk).toBe(true);
+    expect(decision.targetReportStatus).toBe('REJECTED');
+    expect(decision.targetVerificationStatus).toBe('REJECTED');
+  });
 });

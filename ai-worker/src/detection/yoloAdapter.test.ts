@@ -2,6 +2,8 @@ import { normalizeCategory, runYoloInferenceDetailed } from './yoloAdapter';
 import { assessRisk } from '../risk/assessor';
 import { runSmartRouting } from '../routing/router';
 import { evaluateTextQuality } from '../validation/contentValidator';
+import { execFileSync } from 'child_process';
+import fs from 'fs';
 import assert from 'assert';
 import path from 'path';
 
@@ -144,6 +146,72 @@ async function runTests() {
     );
     assert.strictEqual(weakValid.risk, 'LOW');
     assert.strictEqual(weakValid.priority, 'P4');
+  });
+
+  // 2c. Portrait + vegetation background (max_person_ratio ~0.18, vegetation_ratio ~0.48) with "Jalan rusak" -> OUT_OF_CONTEXT & AUTO_REJECT
+  await runTest('Unit: Portrait + nature/vegetation (~0.18 person, ~0.48 veg) with "Jalan rusak" triggers OUT_OF_CONTEXT and AUTO_REJECT', async () => {
+    const pyCandidates = [
+      path.resolve(__dirname, '../../.venv-yolo-gpu/Scripts/python.exe'),
+      path.resolve(__dirname, '../../.venv-yolo/Scripts/python.exe'),
+      path.resolve(__dirname, '../../.venv/Scripts/python.exe'),
+    ];
+    const pythonPath = pyCandidates.find((p) => fs.existsSync(p));
+    assert(pythonPath, 'Python venv executable must exist to test yolo_inference.py negative context rules');
+
+    const aiModelsDir = path.resolve(__dirname, '../../../AI/models').replace(/\\/g, '/');
+    const pyCode = [
+      'import json, sys',
+      `sys.path.insert(0, "${aiModelsDir}")`,
+      'from yolo_inference import evaluate_negative_context_signals',
+      'portrait_veg = evaluate_negative_context_signals(',
+      '  max_person_ratio=0.18, total_person_ratio=0.18, non_infra_ratio=0.0, non_infra_labels=[],',
+      '  negative_objects=[{"class": "person", "confidence": 0.87, "area_ratio": 0.18}],',
+      '  nature={"sky_ratio": 0.10, "vegetation_ratio": 0.48, "neutral_surface_ratio": 0.24},',
+      '  max_damage_conf=0.48, confirmed_count=0, claim_min_conf=0.60',
+      ')',
+      'small_person_veg = evaluate_negative_context_signals(',
+      '  max_person_ratio=0.09, total_person_ratio=0.09, non_infra_ratio=0.0, non_infra_labels=[],',
+      '  negative_objects=[{"class": "person", "confidence": 0.82, "area_ratio": 0.09}],',
+      '  nature={"sky_ratio": 0.08, "vegetation_ratio": 0.42, "neutral_surface_ratio": 0.28},',
+      '  max_damage_conf=0.52, confirmed_count=0, claim_min_conf=0.60',
+      ')',
+      'waterfall_scene = evaluate_negative_context_signals(',
+      '  max_person_ratio=0.0, total_person_ratio=0.0, non_infra_ratio=0.0, non_infra_labels=[],',
+      '  negative_objects=[],',
+      '  nature={"sky_ratio": 0.08, "vegetation_ratio": 0.45, "neutral_surface_ratio": 0.30},',
+      '  max_damage_conf=0.45, confirmed_count=0, claim_min_conf=0.60',
+      ')',
+      'print(json.dumps({"portrait_veg": portrait_veg, "small_person_veg": small_person_veg, "waterfall_scene": waterfall_scene}))',
+    ].join('\n');
+
+    const rawOut = execFileSync(pythonPath!, ['-c', pyCode], { encoding: 'utf8' });
+    const lines = rawOut.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{'));
+    const pyRes = JSON.parse(lines[lines.length - 1]);
+
+    assert.strictEqual(pyRes.portrait_veg.status, 'OUT_OF_CONTEXT');
+    assert.strictEqual(pyRes.portrait_veg.is_out_of_context, true);
+    assert.strictEqual(pyRes.small_person_veg.status, 'OUT_OF_CONTEXT');
+    assert.strictEqual(pyRes.small_person_veg.is_out_of_context, true);
+    assert.strictEqual(pyRes.waterfall_scene.status, 'OUT_OF_CONTEXT');
+    assert.strictEqual(pyRes.waterfall_scene.is_out_of_context, true);
+
+    const riskRes = assessRisk(
+      'Jalan rusak',
+      'ROAD',
+      [{ model: 'YOLO', model_version: '11n', class: 'Crack', confidence: 0.48, bounding_box: { x1: 0, y1: 0, x2: 180, y2: 180 }, inference_status: 'SUCCESS' }],
+      { status: 'LIKELY_AUTHENTIC', ai_generated_prob: 0.01, tampered_prob: 0.04 },
+      null,
+      pyRes.portrait_veg
+    );
+    assert.strictEqual(riskRes.risk, 'UNDETERMINED');
+    assert.strictEqual(riskRes.priority, 'UNASSIGNED');
+    assert.strictEqual(riskRes.blockedRouting, true);
+    assert.strictEqual(riskRes.gateAction, 'AUTO_REJECT');
+    assert.strictEqual(riskRes.recommendations.length, 0);
+    assert.strictEqual(
+      runSmartRouting('Jalan rusak', riskRes.risk, -6.2, 106.8, 'ROAD', Boolean(riskRes.blockedRouting)),
+      null
+    );
   });
 
   // 3. Invalid image input should throw error
