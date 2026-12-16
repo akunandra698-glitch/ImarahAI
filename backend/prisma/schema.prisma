@@ -1,0 +1,210 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model User {
+  id             String   @id @default(uuid())
+  email          String   @unique
+  password       String
+  name           String
+  role           String   @default("CITIZEN")
+  agencyId       String?
+  jurisdictionId String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model Report {
+  id                 String           @id @default(uuid())
+  trackingCode       String           @unique
+  category           String?
+  description        String
+  latitude           Float
+  longitude          Float
+  address            String?
+  status             String           @default("CREATED")
+  citizenName        String?
+  citizenPhone       String?
+  aiRiskLevel        String?
+  aiPriority         String?
+  aiAnalysis         String?
+  aiRoutingRecommend String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  assignee           String?
+  internalNote       String?
+  
+  aiConfidence       Float?
+  aiCategory         String?
+  aiRecommendations  String?
+  
+  // Incident Relational Fields
+  incidentId         String?
+  isDuplicate        Boolean          @default(false)
+  clusterConfidence  Float?           // 0.0 to 1.0
+  incident           Incident?        @relation(fields: [incidentId], references: [id], onDelete: SetNull)
+  
+  // Category Extension
+  subcategory        String?
+  categoryId         String?
+  subcategoryId      String?
+  
+  reportCategory     ReportCategory?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  reportSubcategory  ReportSubcategory? @relation(fields: [subcategoryId], references: [id], onDelete: SetNull)
+  
+  // Verification Fields
+  verificationStatus String           @default("UNVERIFIED") // UNVERIFIED, AI_SCREENED, REVIEW_REQUIRED, VERIFIED, REJECTED, DUPLICATE, INCORRECT_LOCATION, INSUFFICIENT_EVIDENCE
+  verificationScore  Float?
+  verificationRequired Boolean        @default(true)
+  verifiedBy         String?
+  verifiedAt         DateTime?
+  
+  evidence           ReportEvidence[]
+  verification       ReportVerification?
+}
+
+model ReportCategory {
+  id          String               @id @default(uuid())
+  code        String               @unique
+  name        String
+  description String?
+  icon        String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  
+  subcategories ReportSubcategory[]
+  reports       Report[]
+}
+
+model ReportSubcategory {
+  id          String           @id @default(uuid())
+  code        String           @unique
+  categoryId  String
+  name        String
+  description String?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  
+  category    ReportCategory   @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  reports     Report[]
+}
+
+model Incident {
+  id                  String             @id @default(uuid())
+  incidentCode        String             @unique
+  title               String?
+  description         String?
+  latitude            Float
+  longitude           Float
+  address             String?
+  status              String             @default("VERIFICATION_REQUIRED") // DETECTED, VERIFICATION_REQUIRED, VERIFIED, IN_PROGRESS, RESOLVED, CLOSED, MERGED
+  riskLevel           String?
+  priorityLevel       String?
+  confidence          Float?             // Overall AI confidence for this incident
+  reportCount         Int                @default(0)
+  evidenceCount       Int                @default(0)
+  cctvCount           Int                @default(0)
+  firstReportedAt     DateTime           @default(now())
+  verifiedAt          DateTime?
+  verifiedBy          String?            // User ID
+  assignedAgencyId    String?
+  assignedOfficerId   String?
+  internalNote        String?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+  
+  reports             Report[]
+  auditLogs           IncidentAuditLog[]
+}
+
+model IncidentAuditLog {
+  id          String   @id @default(uuid())
+  incidentId  String
+  action      String   // e.g., MERGE, SPLIT, STATUS_CHANGE, PRIORITY_CHANGE
+  actorId     String?  // User ID (if human) or 'AI_WORKER'
+  reason      String?
+  oldValue    String?
+  newValue    String?
+  createdAt   DateTime @default(now())
+  
+  incident    Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+}
+
+model ReportEvidence {
+  id        String   @id @default(uuid())
+  reportId  String
+  fileUrl   String
+  fileType  String
+  source    String   @default("CITIZEN") // CITIZEN, CCTV, GOV
+  createdAt DateTime @default(now())
+  report    Report   @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  
+  verification EvidenceVerification?
+  visionDetections AiVisionDetection[]
+}
+
+model AiVisionDetection {
+  id               String   @id @default(uuid())
+  evidenceId       String
+  model            String
+  modelVersion     String?
+  class            String
+  confidence       Float
+  boundingBox      String?  // Stored as JSON string e.g. {"x1":0,"y1":0,"x2":100,"y2":100}
+  inferenceStatus  String   // SUCCESS, FAILED, DEMO_MODE
+  createdAt        DateTime @default(now())
+
+  evidence         ReportEvidence @relation(fields: [evidenceId], references: [id], onDelete: Cascade)
+}
+
+model ReportVerification {
+  id                    String   @id @default(uuid())
+  reportId              String   @unique
+  evidenceQuality       String?  // HIGH, MEDIUM, LOW, UNKNOWN
+  locationConsistency   String?  // CONSISTENT, LOCATION_MISMATCH, UNDETERMINED
+  contentConsistency    String?  // CONTENT_MISMATCH, CONSISTENT, UNDETERMINED
+  timeConsistency       String?  // TIME_CONSISTENT, TIME_MISMATCH, UNKNOWN
+  duplicateStatus       String?  // EXACT_DUPLICATE, NEAR_DUPLICATE, POSSIBLY_REUSED, NO_MATCH
+  aiGenerationAssessment String? // LIKELY_ORIGINAL, POTENTIALLY_EDITED, POTENTIALLY_AI_GENERATED, SUSPICIOUS, UNDETERMINED
+  
+  report                Report   @relation(fields: [reportId], references: [id], onDelete: Cascade)
+}
+
+model EvidenceVerification {
+  id                    String   @id @default(uuid())
+  evidenceId            String   @unique
+  fileHash              String?
+  perceptualHash        String?
+  mimeType              String?
+  metadataStatus        String?
+  locationConsistency   String?
+  timeConsistency       String?
+  contentConsistency    String?
+  duplicateStatus       String?
+  aiGenerationAssessment String?
+  integrityStatus       String?
+  detectorName          String?
+  detectorVersion       String?
+  detectorConfidence    Float?
+  
+  evidence              ReportEvidence @relation(fields: [evidenceId], references: [id], onDelete: Cascade)
+}
+
+model Notification {
+  id          String   @id @default(uuid())
+  userId      String?
+  title       String
+  message     String
+  type        String   @default("INFO") // INFO, WARNING, CRITICAL, SUCCESS
+  isRead      Boolean  @default(false)
+  link        String?
+  createdAt   DateTime @default(now())
+
+  // Optional relations
+  // user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+}

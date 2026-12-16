@@ -1,0 +1,14 @@
+{
+  ".agents/skills/antislop-human/contrast-check.py": {
+    "mtime": 1790439023.6409497,
+    "seen": 1790666313.7950978,
+    "ast_hash": "a9c5624aded16c49676356559a991574",
+    "semantic_hash": "a9c5624aded16c49676356559a991574"
+  },
+  ".agents/skills/antislop-human/contrast-mcp.py": {
+    "mtime": 1790439023.642949,
+    "seen": 1790666313.795104,
+    "ast_hash": "d92edaa75ecc70e82e3f59ead6ae775a",
+    "semantic_hash": "d92edaa75ecc70e82e3f59ead6ae775a"
+  }
+}

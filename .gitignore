@@ -1,0 +1,45 @@
+node_modules/
+dist/
+build/
+.DS_Store
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# SQLite Databases & Journals
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Uploaded User Evidence Files
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Python Virtual Environments & Cache
+.venv/
+.venv-*/
+ai-worker/.venv*/
+__pycache__/
+*.py[cod]
+
+
+# Test Artifacts
+playwright-report/
+test-results/
+
+
+# Datasets, Weights, & Training Outputs
+AI/datasets/
+ai-worker/datasets/
+runs/
+weights/
+*.pt
+
+# Binaries & Local Logs
+cloudflared.exe
+*.log

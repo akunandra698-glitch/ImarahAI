@@ -1,0 +1,6 @@
+﻿{
+    "python.defaultInterpreterPath":  ".\\ai-worker\\.venv-yolo-gpu\\Scripts\\python.exe",
+    "python.analysis.extraPaths":  [
+                                       "D:\\1.Pribadi\\6.Kuliah\\1.Matkul\\3. Semester 3\\4. AI\\1. AOL(JGN DISENTUH)\\2. AI Project\\ImarahAI\\ai-worker\\.venv-yolo-gpu\\Lib\\site-packages"
+                                   ]
+}
