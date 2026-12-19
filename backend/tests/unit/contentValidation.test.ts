@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { evaluateTextQuality, evaluateVerificationGate } from '../../src/services/contentValidation';
 import { evaluateEvidenceQuality } from '../../src/services/verificationEngine';
+import { mapAuthenticityToAssessment } from '../../src/services/aiImageDetector';
 
 describe('Backend Content Validation & Verification Gate', () => {
   it('flags gibberish/random text like "afasgasgsg" and short placeholders as LOW_QUALITY', () => {
@@ -155,5 +156,104 @@ describe('Backend Content Validation & Verification Gate', () => {
     expect(decision.blockMediumHighRisk).toBe(true);
     expect(decision.targetReportStatus).toBe('REJECTED');
     expect(decision.targetVerificationStatus).toBe('REJECTED');
+  });
+
+  it('escalates tampered_prob 65.8% and 73.5% without camera EXIF to POTENTIALLY_EDITED and NEEDS_REVIEW (not LIKELY_AUTHENTIC / CONSISTENT)', () => {
+    for (const tamperedProb of [0.658, 0.735]) {
+      const mapped = mapAuthenticityToAssessment(
+        {
+          status: 'LIKELY_AUTHENTIC',
+          ai_generated_prob: 0.0,
+          tampered_prob: tamperedProb,
+          models: {
+            'hf-ai-image-detector': { predicted_class: 'REAL', confidence: 1.0 },
+            'v4-casia-infra-ft-gpu': { predicted_class: 'tampered', confidence: tamperedProb },
+          },
+        },
+        ['MISSING_CAMERA_EXIF']
+      );
+
+      expect(mapped.assessment).toBe('POTENTIALLY_EDITED');
+      expect(mapped.assessment).not.toBe('LIKELY_AUTHENTIC');
+      expect(mapped.assessment).not.toBe('LIKELY_ORIGINAL');
+      expect(mapped.indicatorMode).toBe('LOCAL_ANOMALY_BOXES');
+      expect(mapped.imageAnalysisLabel).toBe('Potentially Edited (No EXIF)');
+
+      const decision = evaluateVerificationGate({
+        description: 'Jalan berlubang besar di depan pasar sangat membahayakan',
+        category: 'ROAD',
+        locationConsistency: 'CONSISTENT',
+        overallAiAssessment: mapped.assessment,
+        hasAiMetadata: false,
+        hasCameraExif: false,
+        missingCameraExif: true,
+        tamperedProb,
+        maxVisionConfidence: 0.84,
+        confirmedDamageCount: 2,
+        visualContext: {
+          status: 'INFRASTRUCTURE_CONFIRMED',
+          is_out_of_context: false,
+          max_damage_confidence: 0.84,
+          confirmed_damage_count: 2,
+        },
+      });
+
+      expect(decision.contentConsistency).toBe('NEEDS_MANUAL_REVIEW');
+      expect(decision.contentConsistency).not.toBe('CONSISTENT');
+      expect(decision.gateAction).toBe('AUTO_HOLD');
+      expect(decision.targetReportStatus).toBe('NEEDS_REVIEW');
+      expect(decision.targetVerificationStatus).toBe('REVIEW_REQUIRED');
+      expect(decision.blockAutoRouting).toBe(true);
+      expect(decision.blockMediumHighRisk).toBe(true);
+
+      const quality = evaluateEvidenceQuality({
+        evidenceCount: 1,
+        allEvidenceValid: true,
+        hasDuplicates: false,
+        overallAiAssessment: mapped.assessment,
+        maxFileSize: 180000,
+        maxImageDimension: 1200,
+        hasCameraExif: false,
+        missingCameraExif: true,
+        maxTamperedProb: tamperedProb,
+        maxVisionConfidence: 0.84,
+        visionDetectionCount: 2,
+        contentConsistency: decision.contentConsistency,
+      });
+      expect(quality).toBe('LOW');
+    }
+  });
+
+  it('keeps camera photo with valid EXIF and light compression (65.8% < 78%) as LIKELY_AUTHENTIC and CONSISTENT', () => {
+    const mapped = mapAuthenticityToAssessment(
+      {
+        status: 'LIKELY_AUTHENTIC',
+        ai_generated_prob: 0.0,
+        tampered_prob: 0.658,
+        models: {
+          'hf-ai-image-detector': { predicted_class: 'REAL', confidence: 1.0 },
+          'v4-casia-infra-ft-gpu': { predicted_class: 'tampered', confidence: 0.658 },
+        },
+      },
+      ['CAMERA_EXIF_PRESENT']
+    );
+
+    expect(mapped.assessment).toBe('LIKELY_AUTHENTIC');
+
+    const decision = evaluateVerificationGate({
+      description: 'Jalan berlubang besar di depan pasar',
+      category: 'ROAD',
+      locationConsistency: 'CONSISTENT',
+      overallAiAssessment: mapped.assessment,
+      hasAiMetadata: false,
+      hasCameraExif: true,
+      missingCameraExif: false,
+      tamperedProb: 0.658,
+      maxVisionConfidence: 0.84,
+      confirmedDamageCount: 2,
+    });
+
+    expect(decision.contentConsistency).toBe('CONSISTENT');
+    expect(decision.gateAction).toBe('ALLOW');
   });
 });

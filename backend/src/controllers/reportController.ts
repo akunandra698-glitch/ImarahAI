@@ -3,7 +3,12 @@ import prisma from '../utils/prisma';
 
 import { reverseGeocode } from '../utils/geocoder';
 import { runVerificationPipeline, evaluateEvidenceQuality, pickOverallAiAssessment } from '../services/verificationEngine';
-import { mapAuthenticityToAssessment, formatImageAnalysisSummary, runAiImageDetection } from '../services/aiImageDetector';
+import {
+  mapAuthenticityToAssessment,
+  formatImageAnalysisSummary,
+  runAiImageDetection,
+  TAMPER_NO_EXIF_REVIEW_THRESHOLD,
+} from '../services/aiImageDetector';
 import {
   DAMAGE_CLAIM_MIN_CONFIDENCE,
   evaluateVerificationGate,
@@ -272,6 +277,9 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
     let storedVisualContext: VisualContextInput | null = null;
     let storedWeakDetections: any[] = [];
     const collectedSignals: string[] = [];
+    let maxTamperedProb: number | null = null;
+    let maxAiGeneratedProb: number | null = null;
+    const realignedAssessments: string[] = [];
 
     for (const ev of report.evidence || []) {
       let parsed: any = null;
@@ -350,21 +358,103 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         }
       }
 
+      if (ev.verification?.metadataStatus === 'EXIF_PRESENT') {
+        collectedSignals.push('CAMERA_EXIF_PRESENT');
+      } else if (ev.verification?.metadataStatus === 'MISSING_EXIF') {
+        collectedSignals.push('MISSING_CAMERA_EXIF');
+      }
+
       if (parsed && typeof parsed === 'object') {
-        if (!parsed.imageAnalysisLabel || !parsed.imageAnalysisReason) {
+        const evSignals: string[] = Array.isArray(parsed.signals) ? [...parsed.signals] : [];
+        if (ev.verification?.metadataStatus === 'EXIF_PRESENT' && !evSignals.includes('CAMERA_EXIF_PRESENT')) {
+          evSignals.push('CAMERA_EXIF_PRESENT');
+        } else if (
+          (ev.verification?.metadataStatus === 'MISSING_EXIF' ||
+            (!evSignals.includes('CAMERA_EXIF_PRESENT') && ev.verification?.metadataStatus !== 'EXIF_PRESENT')) &&
+          !evSignals.includes('MISSING_CAMERA_EXIF')
+        ) {
+          evSignals.push('MISSING_CAMERA_EXIF');
+        }
+
+        const evAiProb =
+          typeof parsed.aiGeneratedProb === 'number'
+            ? parsed.aiGeneratedProb
+            : typeof parsed.ai_generated_prob === 'number'
+              ? parsed.ai_generated_prob
+              : null;
+        const evTamperedProb =
+          typeof parsed.tamperedProb === 'number'
+            ? parsed.tamperedProb
+            : typeof parsed.tampered_prob === 'number'
+              ? parsed.tampered_prob
+              : null;
+
+        if (evTamperedProb !== null && (maxTamperedProb === null || evTamperedProb > maxTamperedProb)) {
+          maxTamperedProb = evTamperedProb;
+        }
+        if (evAiProb !== null && (maxAiGeneratedProb === null || evAiProb > maxAiGeneratedProb)) {
+          maxAiGeneratedProb = evAiProb;
+        }
+
+        const evHasExif =
+          ev.verification?.metadataStatus === 'EXIF_PRESENT' ||
+          evSignals.includes('CAMERA_EXIF_PRESENT');
+        const evMissingExif = !evHasExif;
+
+        let effectiveEvStatus =
+          parsed.status ||
+          ev.verification?.aiGenerationAssessment ||
+          report.verification?.aiGenerationAssessment ||
+          'UNDETERMINED';
+
+        const needsTamperedNoExifRealign =
+          evMissingExif &&
+          evTamperedProb !== null &&
+          evTamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD &&
+          (effectiveEvStatus === 'LIKELY_AUTHENTIC' ||
+            effectiveEvStatus === 'LIKELY_ORIGINAL' ||
+            effectiveEvStatus === 'LIKELY_CAMERA_CAPTURED' ||
+            effectiveEvStatus === 'NEEDS_MANUAL_REVIEW' ||
+            effectiveEvStatus === 'SUSPICIOUS' ||
+            effectiveEvStatus === 'UNDETERMINED');
+
+        if (needsTamperedNoExifRealign) {
+          effectiveEvStatus = 'POTENTIALLY_EDITED';
+          parsed.status = 'POTENTIALLY_EDITED';
+          parsed.signals = Array.from(new Set(evSignals));
+        }
+
+        if (!parsed.imageAnalysisLabel || !parsed.imageAnalysisReason || needsTamperedNoExifRealign) {
           const summary = formatImageAnalysisSummary({
-            assessment:
-              parsed.status ||
-              ev.verification?.aiGenerationAssessment ||
-              report.verification?.aiGenerationAssessment ||
-              'UNDETERMINED',
-            aiGeneratedProb: parsed.aiGeneratedProb ?? null,
-            tamperedProb: parsed.tamperedProb ?? null,
+            assessment: effectiveEvStatus,
+            aiGeneratedProb: evAiProb,
+            tamperedProb: evTamperedProb,
             models: parsed.models ?? null,
             anomalyRegions: parsed.anomalyRegions ?? [],
-            signals: parsed.signals ?? [],
+            signals: Array.from(new Set(evSignals)),
           });
-          parsed = { ...parsed, ...summary };
+          parsed = { ...parsed, ...summary, status: effectiveEvStatus, signals: Array.from(new Set(evSignals)) };
+        }
+
+        if (needsTamperedNoExifRealign && ev.verification) {
+          ev.verification.aiGenerationAssessment = 'POTENTIALLY_EDITED';
+          ev.verification.detectorConfidence = evTamperedProb;
+          const updatedJson = JSON.stringify(parsed);
+          ev.verification.contentConsistency = updatedJson;
+          await prisma.evidenceVerification
+            .update({
+              where: { id: ev.verification.id },
+              data: {
+                aiGenerationAssessment: 'POTENTIALLY_EDITED',
+                detectorConfidence: evTamperedProb,
+                contentConsistency: updatedJson,
+              },
+            })
+            .catch(() => {});
+        }
+
+        if (effectiveEvStatus) {
+          realignedAssessments.push(effectiveEvStatus);
         }
         if (parsed.visualContext && !storedVisualContext) {
           storedVisualContext = parsed.visualContext;
@@ -382,11 +472,6 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
           authenticityDetails = parsed;
         }
       }
-      if (ev.verification?.metadataStatus === 'EXIF_PRESENT') {
-        collectedSignals.push('CAMERA_EXIF_PRESENT');
-      } else if (ev.verification?.metadataStatus === 'MISSING_EXIF') {
-        collectedSignals.push('MISSING_CAMERA_EXIF');
-      }
     }
 
     if (report.verification) {
@@ -402,6 +487,24 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         (report.verification.duplicateStatus !== null &&
           report.verification.duplicateStatus !== 'NO_MATCH');
 
+      let effectiveOverallAi =
+        realignedAssessments.length > 0
+          ? pickOverallAiAssessment(realignedAssessments)
+          : report.verification.aiGenerationAssessment || 'UNDETERMINED';
+
+      if (
+        !hasCameraExif &&
+        maxTamperedProb !== null &&
+        maxTamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD &&
+        (effectiveOverallAi === 'LIKELY_AUTHENTIC' ||
+          effectiveOverallAi === 'LIKELY_ORIGINAL' ||
+          effectiveOverallAi === 'LIKELY_CAMERA_CAPTURED' ||
+          effectiveOverallAi === 'NEEDS_MANUAL_REVIEW' ||
+          effectiveOverallAi === 'UNDETERMINED')
+      ) {
+        effectiveOverallAi = 'POTENTIALLY_EDITED';
+      }
+
       const allWeak = storedWeakDetections.length > 0 ? storedWeakDetections : weakDetectionsFound;
       if (maxVisionConf === null && allWeak.length > 0) {
         maxVisionConf = Math.max(...allWeak.map((d: any) => Number(d.confidence) || 0));
@@ -412,10 +515,11 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         category: report.category || report.aiCategory || '',
         subcategory: report.subcategory || null,
         locationConsistency: report.verification.locationConsistency || 'CONSISTENT',
-        overallAiAssessment: report.verification.aiGenerationAssessment || 'UNDETERMINED',
+        overallAiAssessment: effectiveOverallAi,
         hasAiMetadata,
         hasCameraExif,
         missingCameraExif: !hasCameraExif,
+        tamperedProb: maxTamperedProb,
         maxVisionConfidence: maxVisionConf,
         confirmedDamageCount: confirmedDetectionCount,
         visualContext: storedVisualContext,
@@ -428,19 +532,25 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         evidenceCount: (report.evidence || []).length,
         allEvidenceValid: (report.evidence || []).length > 0,
         hasDuplicates,
-        overallAiAssessment: report.verification.aiGenerationAssessment || 'UNDETERMINED',
+        overallAiAssessment: effectiveOverallAi,
         maxFileSize: 50000,
         maxImageDimension: 800,
         hasCameraExif,
         maxVisionConfidence: maxVisionConf,
         visionDetectionCount: confirmedDetectionCount,
         contentConsistency: gate.contentConsistency,
+        maxTamperedProb,
+        maxAiGeneratedProb,
         hasEditingSoftwareExif,
         hasAiMetadata,
         missingCameraExif: !hasCameraExif,
       });
 
       const verifUpdates: Record<string, any> = {};
+      if (report.verification.aiGenerationAssessment !== effectiveOverallAi) {
+        report.verification.aiGenerationAssessment = effectiveOverallAi;
+        verifUpdates.aiGenerationAssessment = effectiveOverallAi;
+      }
       if (report.verification.contentConsistency !== gate.contentConsistency) {
         report.verification.contentConsistency = gate.contentConsistency;
         verifUpdates.contentConsistency = gate.contentConsistency;
@@ -478,7 +588,8 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
           });
         } else if (
           gate.gateAction === 'AUTO_HOLD' &&
-          (report.aiRiskLevel === 'MEDIUM' ||
+          (report.status !== 'NEEDS_REVIEW' ||
+            report.aiRiskLevel === 'MEDIUM' ||
             report.aiRiskLevel === 'HIGH' ||
             report.aiRiskLevel === 'CRITICAL' ||
             report.aiRoutingRecommend)
@@ -985,9 +1096,16 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         uniqueExistingSignals.includes('MISSING_CAMERA_EXIF') ||
         uniqueExistingSignals.includes('MISSING_CAMERA_EXIF_DATA');
 
+      const effectiveSignals = Array.from(
+        new Set([
+          ...uniqueExistingSignals,
+          ...(missingCameraExif ? ['MISSING_CAMERA_EXIF'] : ['CAMERA_EXIF_PRESENT']),
+        ])
+      );
+
       let mappedAuthResult: ReturnType<typeof mapAuthenticityToAssessment> | null = null;
       if (authenticity && typeof authenticity === 'object') {
-        mappedAuthResult = mapAuthenticityToAssessment(authenticity, uniqueExistingSignals);
+        mappedAuthResult = mapAuthenticityToAssessment(authenticity, effectiveSignals);
         if (
           mappedAuthResult.assessment &&
           mappedAuthResult.assessment !== 'INCONCLUSIVE' &&
@@ -1014,6 +1132,32 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         overallAiAssessment = 'SUSPECTED_AI_GENERATED';
       }
 
+      const resolvedTamperedProb: number | null =
+        typeof mappedAuthResult?.tamperedProb === 'number'
+          ? mappedAuthResult.tamperedProb
+          : typeof authenticity?.tampered_prob === 'number'
+            ? authenticity.tampered_prob
+            : null;
+      const resolvedAiProb: number | null =
+        typeof mappedAuthResult?.aiGeneratedProb === 'number'
+          ? mappedAuthResult.aiGeneratedProb
+          : typeof authenticity?.ai_generated_prob === 'number'
+            ? authenticity.ai_generated_prob
+            : null;
+
+      if (
+        missingCameraExif &&
+        resolvedTamperedProb !== null &&
+        resolvedTamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD &&
+        (overallAiAssessment === 'LIKELY_AUTHENTIC' ||
+          overallAiAssessment === 'LIKELY_ORIGINAL' ||
+          overallAiAssessment === 'LIKELY_CAMERA_CAPTURED' ||
+          overallAiAssessment === 'NEEDS_MANUAL_REVIEW' ||
+          overallAiAssessment === 'UNDETERMINED')
+      ) {
+        overallAiAssessment = 'POTENTIALLY_EDITED';
+      }
+
       // 4. Evaluasi Kualitas Teks, Konsistensi Konten, & Gate Auto-Hold / Auto-Reject SEBELUM clustering/routing
       const gateDecision = evaluateVerificationGate({
         description: report.description,
@@ -1024,6 +1168,7 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         hasAiMetadata,
         hasCameraExif,
         missingCameraExif,
+        tamperedProb: resolvedTamperedProb,
         maxVisionConfidence,
         confirmedDamageCount: visionDetections.length,
         visualContext,
@@ -1045,10 +1190,8 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         maxVisionConfidence,
         visionDetectionCount: visionDetections.length,
         contentConsistency,
-        maxTamperedProb:
-          typeof authenticity?.tampered_prob === 'number' ? authenticity.tampered_prob : null,
-        maxAiGeneratedProb:
-          typeof authenticity?.ai_generated_prob === 'number' ? authenticity.ai_generated_prob : null,
+        maxTamperedProb: resolvedTamperedProb,
+        maxAiGeneratedProb: resolvedAiProb,
         hasEditingSoftwareExif,
         hasAiMetadata,
         missingCameraExif,
@@ -1081,7 +1224,7 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
                 models: mappedAuthResult.models ?? authenticity?.models ?? null,
               }
             : { status: overallAiAssessment }),
-          signals: uniqueExistingSignals,
+          signals: effectiveSignals,
           visualContext,
           weakDetections: weakDetections.map((d: any) => ({
             class: d.class,
@@ -1254,6 +1397,7 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
       else if (evidenceQuality === 'LOW') verificationScore -= 25;
       if (overallAiAssessment === 'LIKELY_AUTHENTIC') verificationScore += 15;
       else if (overallAiAssessment.startsWith('SUSPECTED_')) verificationScore -= 30;
+      else if (overallAiAssessment === 'POTENTIALLY_EDITED' || overallAiAssessment === 'SUSPICIOUS') verificationScore -= 15;
       if (locationConsistency === 'CONSISTENT') verificationScore += 5;
       else if (locationConsistency === 'LOCATION_MISMATCH') verificationScore -= 20;
       if (contentConsistency === 'CONSISTENT') verificationScore += 5;

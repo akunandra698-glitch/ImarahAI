@@ -63,6 +63,15 @@ model Report {
   verificationRequired Boolean        @default(true)
   verifiedBy         String?
   verifiedAt         DateTime?
+
+  // Handling & Dispatch Management Fields
+  handlingStatus     String           @default("UNASSIGNED") @map("handling_status") // UNASSIGNED, DISPATCHED, IN_PROGRESS, RESOLVED
+  assignedUnit       String?          @map("assigned_unit")
+  handlingNotes      String?          @map("handling_notes")
+  dispatchedAt       DateTime?        @map("dispatched_at")
+  resolvedAt         DateTime?        @map("resolved_at")
+  afterImageUrl      String?          @map("after_image_url")
+  handlingHistory    String?          @map("handling_history") // JSON array [{ status, note, updatedBy, updatedAt }]
   
   evidence           ReportEvidence[]
   verification       ReportVerification?

@@ -332,10 +332,16 @@ def _sector_name_id(cx_pct: float, cy_pct: float) -> str:
     return f"{vert}-{horiz}"
 
 
-def compute_ela_anomaly_regions(image_path: str, grid_size: int = 8, max_regions: int = 2) -> list:
+def compute_ela_anomaly_regions(
+    image_path: str,
+    grid_size: int = 8,
+    max_regions: int = 2,
+    damage_detections: list = None,
+) -> list:
     """
-    Menghitung Error Level Analysis (ELA) & variansi residual kompresi lokal pada grid 8x8
-    untuk menandai perkiraan blok/area pada citra yang memiliki deviasi kompresi/tekstur tertinggi.
+    Menghitung Error Level Analysis (ELA) terkalibrasi (JPEG residual + chromatic ELA +
+    peredaman latar langit/vegetasi + kalibrasi kontras patch-vs-ring pada ROI kerusakan)
+    pada grid 8x8 untuk menandai perkiraan blok/area dengan deviasi kompresi/manipulasi tertinggi.
     """
     try:
         with Image.open(image_path) as img:
@@ -349,11 +355,21 @@ def compute_ela_anomaly_regions(image_path: str, grid_size: int = 8, max_regions
             buf.seek(0)
             with Image.open(buf) as resaved:
                 resaved_rgb = resaved.convert("RGB")
-                diff_img = ImageChops.difference(rgb, resaved_rgb)
-                diff_arr = np.asarray(diff_img, dtype=np.float32)
+                orig_arr = np.asarray(rgb, dtype=np.float32)
+                diff_arr = np.abs(orig_arr - np.asarray(resaved_rgb, dtype=np.float32))
 
-        # Rata-rata deviasi RGB per piksel + penguatan gradien tepi lokal
         pixel_ela = np.mean(diff_arr, axis=2)
+        pixel_cela = (
+            np.abs(diff_arr[:, :, 0] - diff_arr[:, :, 1])
+            + np.abs(diff_arr[:, :, 1] - diff_arr[:, :, 2])
+        ) / 2.0
+
+        # Masker latar langit/vegetasi agar tepi daun/awan kontras tinggi tidak mendominasi ELA jalan
+        r_ch, g_ch, b_ch = orig_arr[:, :, 0], orig_arr[:, :, 1], orig_arr[:, :, 2]
+        is_foliage = (g_ch > r_ch + 12.0) & (g_ch > b_ch + 10.0)
+        is_sky = (b_ch > 140.0) & (b_ch >= r_ch) & (g_ch > 120.0)
+        bg_mask = is_foliage | is_sky
+
         h, w = pixel_ela.shape
         cell_h = max(1, h // grid_size)
         cell_w = max(1, w // grid_size)
@@ -365,10 +381,16 @@ def compute_ela_anomaly_regions(image_path: str, grid_size: int = 8, max_regions
             for c in range(grid_size):
                 x0 = c * cell_w
                 x1 = w if c == grid_size - 1 else (c + 1) * cell_w
-                patch = pixel_ela[y0:y1, x0:x1]
-                if patch.size > 0:
-                    # Kombinasi rata-rata dan persentil ke-90 agar sensitif terhadap objek editan lokal
-                    block_scores[r, c] = 0.5 * float(np.mean(patch)) + 0.5 * float(np.percentile(patch, 90))
+                patch_ela = pixel_ela[y0:y1, x0:x1]
+                patch_cela = pixel_cela[y0:y1, x0:x1]
+                if patch_ela.size > 0:
+                    bg_ratio = float(np.mean(bg_mask[y0:y1, x0:x1]))
+                    raw_score = (
+                        0.5 * float(np.mean(patch_ela))
+                        + 0.5 * float(np.percentile(patch_ela, 90))
+                        + 0.35 * float(np.percentile(patch_cela, 90))
+                    )
+                    block_scores[r, c] = raw_score * (1.0 - 0.55 * bg_ratio)
 
         mean_val = float(np.mean(block_scores))
         std_val = float(np.std(block_scores))
@@ -377,11 +399,106 @@ def compute_ela_anomaly_regions(image_path: str, grid_size: int = 8, max_regions
 
         z_grid = (block_scores - mean_val) / std_val
         col_letters = "ABCDEFGH"
+        regions = []
 
-        # Ambil kandidat sel dengan z_score tertinggi
+        # 1. Kalibrasi kontras ELA patch-vs-ring pada objek kerusakan terdeteksi (bila tersedia)
+        best_roi = None
+        best_roi_rank = -1.0
+        if damage_detections and isinstance(damage_detections, list):
+            for det in damage_detections:
+                bbox = det.get("bounding_box") if isinstance(det, dict) else None
+                if not isinstance(bbox, dict):
+                    continue
+                bx1 = max(0, min(w - 1, int(round(float(bbox.get("x1", 0))))))
+                by1 = max(0, min(h - 1, int(round(float(bbox.get("y1", 0))))))
+                bx2 = max(0, min(w, int(round(float(bbox.get("x2", 0))))))
+                by2 = max(0, min(h, int(round(float(bbox.get("y2", 0))))))
+                bw = bx2 - bx1
+                bh = by2 - by1
+                if bw < 16 or bh < 16:
+                    continue
+                area_ratio = (bw * bh) / float(w * h)
+                if area_ratio < 0.015 or area_ratio > 0.65:
+                    continue
+
+                rx1 = max(0, int(bx1 - 0.25 * bw))
+                ry1 = max(0, int(by1 - 0.25 * bh))
+                rx2 = min(w, int(bx2 + 0.25 * bw))
+                ry2 = min(h, int(by2 + 0.25 * bh))
+                inner = pixel_ela[by1:by2, bx1:bx2]
+                ring_mask = np.ones((ry2 - ry1, rx2 - rx1), dtype=bool)
+                ring_mask[by1 - ry1:by2 - ry1, bx1 - rx1:bx2 - rx1] = False
+                outer = pixel_ela[ry1:ry2, rx1:rx2][ring_mask]
+                if inner.size == 0 or outer.size == 0:
+                    continue
+
+                mean_ratio = float(np.mean(inner)) / (float(np.mean(outer)) + 1e-5)
+                p90_ratio = float(np.percentile(inner, 90)) / (float(np.percentile(outer, 90)) + 1e-5)
+                contrast_ratio = max(mean_ratio, p90_ratio)
+
+                c0 = max(0, min(grid_size - 1, int((bx1 / float(w)) * grid_size)))
+                c1 = max(0, min(grid_size - 1, int(((bx2 - 1) / float(w)) * grid_size)))
+                r0 = max(0, min(grid_size - 1, int((by1 / float(h)) * grid_size)))
+                r1 = max(0, min(grid_size - 1, int(((by2 - 1) / float(h)) * grid_size)))
+                roi_peak_z = float(np.max(z_grid[r0:r1 + 1, c0:c1 + 1]))
+
+                if contrast_ratio >= 1.04 or roi_peak_z >= 1.0:
+                    conf = float(det.get("confidence", 0.6))
+                    size_weight = 1.0 if area_ratio <= 0.45 else 0.85
+                    rank = contrast_ratio * (0.6 + 0.4 * conf) * size_weight
+                    if rank > best_roi_rank:
+                        best_roi_rank = rank
+                        best_roi = (bx1, by1, bx2, by2, contrast_ratio, roi_peak_z)
+
+        if best_roi is not None:
+            bx1, by1, bx2, by2, contrast_ratio, roi_peak_z = best_roi
+            raw_x_pct = (bx1 / float(w)) * 100.0
+            raw_y_pct = (by1 / float(h)) * 100.0
+            raw_w_pct = ((bx2 - bx1) / float(w)) * 100.0
+            raw_h_pct = ((by2 - by1) / float(h)) * 100.0
+            pad_x = min(3.5, raw_w_pct * 0.12)
+            pad_y = min(3.5, raw_h_pct * 0.12)
+            x_pct = round(max(0.0, raw_x_pct - pad_x), 1)
+            y_pct = round(max(0.0, raw_y_pct - pad_y), 1)
+            x2_pct = round(min(100.0, raw_x_pct + raw_w_pct + pad_x), 1)
+            y2_pct = round(min(100.0, raw_y_pct + raw_h_pct + pad_y), 1)
+            w_pct = round(max(4.0, x2_pct - x_pct), 1)
+            h_pct = round(max(4.0, y2_pct - y_pct), 1)
+            area_pct = round((w_pct * h_pct) / 100.0, 1)
+
+            c_min = max(0, min(grid_size - 1, int((x_pct / 100.0) * grid_size)))
+            c_max = max(c_min, min(grid_size - 1, int(((x_pct + w_pct - 0.1) / 100.0) * grid_size)))
+            r_min = max(0, min(grid_size - 1, int((y_pct / 100.0) * grid_size)))
+            r_max = max(r_min, min(grid_size - 1, int(((y_pct + h_pct - 0.1) / 100.0) * grid_size)))
+            start_ref = f"{col_letters[c_min]}{r_min + 1}"
+            end_ref = f"{col_letters[c_max]}{r_max + 1}"
+            grid_code = start_ref if start_ref == end_ref else f"{start_ref}-{end_ref}"
+            sector = _sector_name_id(x_pct + w_pct / 2.0, y_pct + h_pct / 2.0)
+            norm_intensity = round(
+                min(0.96, max(0.66, 0.62 + max(0.0, contrast_ratio - 1.0) * 1.4 + max(0.0, roi_peak_z) * 0.06)),
+                2,
+            )
+
+            regions.append({
+                "id": "ela-region-1",
+                "grid_ref": f"Blok {grid_code} ({sector})",
+                "sector": sector,
+                "x_pct": x_pct,
+                "y_pct": y_pct,
+                "w_pct": w_pct,
+                "h_pct": h_pct,
+                "area_pct": area_pct,
+                "anomaly_score": norm_intensity,
+                "z_score": round(max(roi_peak_z, (contrast_ratio - 1.0) * 10.0), 2),
+                "description": (
+                    f"Deviasi kompresi/ELA lokal pada area objek kerusakan di {sector} [Blok {grid_code}] "
+                    f"(rasio ELA vs permukaan sekitar {contrast_ratio:.2f}x, mencakup {area_pct}% area gambar)."
+                ),
+            })
+
+        # 2. Kandidat blok grid BG-dampened ELA dengan z_score tertinggi (tanpa tumpang tindih berlebihan)
         flat_indices = np.argsort(z_grid, axis=None)[::-1]
         used = np.zeros((grid_size, grid_size), dtype=bool)
-        regions = []
 
         for idx in flat_indices:
             if len(regions) >= max_regions:
@@ -391,15 +508,14 @@ def compute_ela_anomaly_regions(image_path: str, grid_size: int = 8, max_regions
             if used[r, c]:
                 continue
             peak_z = float(z_grid[r, c])
-            if peak_z < 0.85 and len(regions) > 0:
+            if peak_z < (1.15 if len(regions) > 0 else 0.85) and len(regions) > 0:
                 break
 
-            # Perluas ke tetangga langsung (3x3) yang juga memiliki z_score tinggi (>= 0.75)
             r_min, r_max = r, r
             c_min, c_max = c, c
             for nr in range(max(0, r - 1), min(grid_size, r + 2)):
                 for nc in range(max(0, c - 1), min(grid_size, c + 2)):
-                    if not used[nr, nc] and float(z_grid[nr, nc]) >= max(0.75, peak_z * 0.6):
+                    if not used[nr, nc] and float(z_grid[nr, nc]) >= max(0.85, peak_z * 0.65):
                         r_min = min(r_min, nr)
                         r_max = max(r_max, nr)
                         c_min = min(c_min, nc)
@@ -411,14 +527,33 @@ def compute_ela_anomaly_regions(image_path: str, grid_size: int = 8, max_regions
             y_pct = round((r_min / grid_size) * 100.0, 1)
             w_pct = round(((c_max - c_min + 1) / grid_size) * 100.0, 1)
             h_pct = round(((r_max - r_min + 1) / grid_size) * 100.0, 1)
-            area_pct = round((w_pct * h_pct) / 100.0, 1)
 
+            # Lewati bila tumpang tindih kuat dengan region #1 yang sudah terkalibrasi
+            overlaps_existing = False
+            for reg in regions:
+                ix1 = max(x_pct, reg["x_pct"])
+                iy1 = max(y_pct, reg["y_pct"])
+                ix2 = min(x_pct + w_pct, reg["x_pct"] + reg["w_pct"])
+                iy2 = min(y_pct + h_pct, reg["y_pct"] + reg["h_pct"])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                cur_area = max(1e-5, w_pct * h_pct)
+                cx = x_pct + w_pct / 2.0
+                cy = y_pct + h_pct / 2.0
+                center_inside = (
+                    reg["x_pct"] <= cx <= reg["x_pct"] + reg["w_pct"]
+                    and reg["y_pct"] <= cy <= reg["y_pct"] + reg["h_pct"]
+                )
+                if center_inside or (inter / cur_area) >= 0.30:
+                    overlaps_existing = True
+                    break
+            if overlaps_existing:
+                continue
+
+            area_pct = round((w_pct * h_pct) / 100.0, 1)
             start_ref = f"{col_letters[c_min]}{r_min + 1}"
             end_ref = f"{col_letters[c_max]}{r_max + 1}"
             grid_code = start_ref if start_ref == end_ref else f"{start_ref}-{end_ref}"
             sector = _sector_name_id(x_pct + w_pct / 2.0, y_pct + h_pct / 2.0)
-
-            # Normalisasi skor anomali visual ke rentang 0.55 - 0.98
             norm_intensity = round(min(0.98, max(0.55, 0.55 + (peak_z / 4.0) * 0.40)), 2)
 
             regions.append({
@@ -583,7 +718,7 @@ def build_authenticity_summary(
     }
 
 
-def run_authenticity_check(image_path: str):
+def run_authenticity_check(image_path: str, damage_detections: list = None):
     if os.environ.get("ENABLE_AUTHENTICITY_CHECK", "true").strip().lower() in ("0", "false", "no"):
         log_err("Authenticity check is disabled via ENABLE_AUTHENTICITY_CHECK")
         return {"status": "DISABLED", "models": {}}
@@ -695,15 +830,17 @@ def run_authenticity_check(image_path: str):
     else:
         status = "LIKELY_AUTHENTIC"
 
-    # Hitung lokalisasi blok anomali ELA hanya apabila memang ada indikasi manipulasi/review di atas ambang
+    # Hitung lokalisasi blok anomali ELA apabila ada indikasi manipulasi (>= 0.60, termasuk zona tanpa EXIF)
     anomaly_regions = []
-    should_run_ela = status in ("SUSPECTED_TAMPERED", "SUSPECTED_AI_AND_TAMPERED") or (
-        status == "NEEDS_MANUAL_REVIEW"
-        and tampered_prob is not None
-        and tampered_prob >= tamper_review_threshold
+    should_run_ela = (
+        status in ("SUSPECTED_TAMPERED", "SUSPECTED_AI_AND_TAMPERED")
+        or (tampered_prob is not None and tampered_prob >= 0.60)
     )
     if should_run_ela:
-        anomaly_regions = compute_ela_anomaly_regions(image_path)
+        anomaly_regions = compute_ela_anomaly_regions(
+            image_path,
+            damage_detections=damage_detections,
+        )
 
     summary = build_authenticity_summary(
         status=status,
@@ -1078,7 +1215,7 @@ def run_inference(image_path, category=""):
         }
 
     if (category or "").strip() == "--authenticity-only":
-        authenticity = run_authenticity_check(image_path)
+        authenticity = run_authenticity_check(image_path, damage_detections=detections)
         return {
             "model": "YOLO11-Authenticity",
             "model_version": "11n-cls",
@@ -1163,7 +1300,7 @@ def run_inference(image_path, category=""):
             ]
             inference_status = "SUCCESS" if len(detections) > 0 else "NO_DETECTION"
 
-        authenticity = run_authenticity_check(image_path)
+        authenticity = run_authenticity_check(image_path, damage_detections=detections)
 
         return {
             "model": "YOLO",

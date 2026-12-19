@@ -166,7 +166,15 @@ const DashboardMap: React.FC = () => {
                   </p>
                   
                   <div className="flex justify-between items-center border-t border-border pt-2 mt-2">
-                    <span className="text-[10px] font-semibold text-text-muted uppercase">{formatEnumLabel(inc.status)}</span>
+                    <span
+                      className={`text-[10px] font-semibold uppercase ${
+                        inc.status === 'RESOLVED' || inc.status === 'CLOSED'
+                          ? 'text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200'
+                          : 'text-text-muted'
+                      }`}
+                    >
+                      {formatEnumLabel(inc.status)}
+                    </span>
                     <Link to={`/dashboard/incident/${inc.id}`} className="text-xs font-medium text-primary hover:underline">
                       Lihat Detail &rarr;
                     </Link>

@@ -35,8 +35,8 @@ export const GovLayout: React.FC<GovLayoutProps> = ({ children, title, actions }
     { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={20} /> },
     { name: 'Peta Risiko', path: '/dashboard/map', icon: <MapIcon size={20} /> },
     { name: 'Antrean Verifikasi', path: '/dashboard/verification', icon: <FileSearch size={20} /> },
-    { name: 'Prioritas (Mock)', path: '/dashboard?tab=prioritas', icon: <AlertTriangle size={20} /> },
-    { name: 'Penanganan (Mock)', path: '/dashboard?tab=penanganan', icon: <ClipboardList size={20} /> },
+    { name: 'Prioritas', path: '/dashboard/priorities', icon: <AlertTriangle size={20} /> },
+    { name: 'Penanganan', path: '/dashboard/handling', icon: <ClipboardList size={20} /> },
     { name: 'CCTV Integrasi (Mock)', path: '/dashboard?tab=cctv', icon: <Video size={20} /> },
   ];
 

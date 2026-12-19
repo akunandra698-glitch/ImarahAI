@@ -5,7 +5,10 @@ import ExifReader from 'exifreader';
 
 export type AssessmentLabel =
   | 'LIKELY_AUTHENTIC'
+  | 'LIKELY_ORIGINAL'
   | 'NEEDS_MANUAL_REVIEW'
+  | 'POTENTIALLY_EDITED'
+  | 'SUSPICIOUS'
   | 'SUSPECTED_AI_GENERATED'
   | 'SUSPECTED_TAMPERED'
   | 'SUSPECTED_AI_AND_TAMPERED'
@@ -51,6 +54,7 @@ export interface AnomalyRegion {
 export type ImageAnalysisLabel =
   | 'AI Image Detected'
   | 'Edited Image'
+  | 'Potentially Edited (No EXIF)'
   | 'Needs Manual Review'
   | 'Original Image / No Manipulation'
   | 'Analysis Unavailable';
@@ -322,8 +326,28 @@ function runLocalYoloAuthenticity(fullPath: string): Promise<any> {
   });
 }
 
+export const TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60;
 export const TAMPER_REVIEW_THRESHOLD = 0.78;
 export const TAMPER_CRITICAL_THRESHOLD = 0.85;
+
+export function isMissingCameraExifSignals(signals: string[] = []): boolean {
+  const hasExplicitExif = signals.includes('CAMERA_EXIF_PRESENT');
+  const hasMissingFlag =
+    signals.includes('MISSING_CAMERA_EXIF') || signals.includes('MISSING_CAMERA_EXIF_DATA');
+  return hasMissingFlag && !hasExplicitExif;
+}
+
+export function isTamperedWithoutExif(
+  tamperedProb: number | null | undefined,
+  signals: string[] = []
+): boolean {
+  return (
+    typeof tamperedProb === 'number' &&
+    tamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD &&
+    isMissingCameraExifSignals(signals)
+  );
+}
+
 export const getModelDistributionLimitationNote = (aiModelName: string, tpModelName: string) =>
   `Catatan: ${aiModelName} & ${tpModelName} merupakan classifier berbasis distribusi data latih; generator AI fotorealistik gaya baru atau kompresi ekstrem dapat memengaruhi prediksi.`;
 
@@ -368,6 +392,9 @@ export const formatImageAnalysisSummary = (params: {
   let indicatorMode: IndicatorMode = 'NONE';
   let reason = params.pythonReason || '';
 
+  const missingExif = isMissingCameraExifSignals(signals);
+  const hasTamperedNoExif = missingExif && tpP !== null && tpP >= TAMPER_NO_EXIF_REVIEW_THRESHOLD;
+
   if (st === 'SUSPECTED_AI_AND_TAMPERED') {
     imageAnalysisLabel = 'AI Image Detected';
     imageAnalysisSublabel = 'Indikasi Ganda: Generasi AI & Manipulasi Digital';
@@ -388,11 +415,7 @@ export const formatImageAnalysisSummary = (params: {
     if (!reason) {
       reason = `Model ${aiModelName} mendeteksi probabilitas gambar generasi AI (FAKE) tinggi sebesar ${aiP !== null ? (aiP * 100).toFixed(1) + '%' : '>=75%'}${realP !== null ? ` (REAL: ${(realP * 100).toFixed(1)}%)` : ''}. Artefak sintetis AI bersifat menyeluruh pada seluruh citra.`;
     }
-  } else if (
-    st === 'SUSPECTED_TAMPERED' ||
-    st === 'LIKELY_MANIPULATED' ||
-    st === 'POTENTIALLY_EDITED'
-  ) {
+  } else if (st === 'SUSPECTED_TAMPERED' || st === 'LIKELY_MANIPULATED') {
     imageAnalysisLabel = 'Edited Image';
     imageAnalysisSublabel = 'Probabilitas Tinggi Manipulasi / Suntingan Digital (>=85%)';
     dominantSignal = 'TAMPERED';
@@ -403,6 +426,20 @@ export const formatImageAnalysisSummary = (params: {
           ? ` Indikasi anomali kompresi/tekstur lokal terkuat berada pada ${regions[0].grid_ref} (${regions[0].area_pct}% area citra).`
           : '';
       reason = `Model ${tpModelName} mendeteksi probabilitas manipulasi/editan (tampered) tinggi sebesar ${tpP !== null ? (tpP * 100).toFixed(1) + '%' : '>=85%'}${origP !== null ? ` (original: ${(origP * 100).toFixed(1)}%)` : ''}${realP !== null ? `, sementara ${aiModelName} memprediksi foto kamera REAL (${(realP * 100).toFixed(1)}%)` : ''}.${regText}`;
+    }
+  } else if (st === 'POTENTIALLY_EDITED' || (hasTamperedNoExif && (st === 'LIKELY_AUTHENTIC' || st === 'LIKELY_ORIGINAL' || st === 'LIKELY_CAMERA_CAPTURED' || st === 'NEEDS_MANUAL_REVIEW' || st === 'SUSPICIOUS'))) {
+    imageAnalysisLabel = hasTamperedNoExif ? 'Potentially Edited (No EXIF)' : 'Needs Manual Review';
+    imageAnalysisSublabel = hasTamperedNoExif
+      ? 'Indikasi Editan / Manipulasi (>=60%) Tanpa Metadata EXIF — Perlu Verifikasi Manual'
+      : 'Indikasi Potensi Suntingan Digital — Perlu Verifikasi Manual';
+    dominantSignal = 'TAMPERED';
+    indicatorMode = 'LOCAL_ANOMALY_BOXES';
+    if (!reason || reason.includes('diklasifikasikan asli') || reason.includes('zona kompresi ringan')) {
+      const regText =
+        regions.length > 0
+          ? ` Indikasi area anomali kompresi/tekstur lokal tertinggi berada pada ${regions[0].grid_ref} (${regions[0].area_pct}% area citra).`
+          : '';
+      reason = `Model ${tpModelName} mencatat skor manipulasi/editan (tampered) sebesar ${tpP !== null ? (tpP * 100).toFixed(1) + '%' : '>=60%'}${origP !== null ? ` (original: ${(origP * 100).toFixed(1)}%)` : ''} pada foto tanpa metadata kamera asli (EXIF). Kombinasi skor tampered >= 60% dan ketiadaan EXIF kamera tidak dapat dianggap asli/konsisten secara otomatis sehingga wajib diverifikasi manual oleh petugas.${regText}`;
     }
   } else if (st === 'NEEDS_MANUAL_REVIEW' || st === 'SUSPICIOUS') {
     imageAnalysisLabel = 'Needs Manual Review';
@@ -532,24 +569,33 @@ export const mapAuthenticityToAssessment = (
   let assessment: AssessmentLabel = 'INCONCLUSIVE';
   let confidence: number | null = null;
 
+  const missingExif = isMissingCameraExifSignals(signals);
+  const hasTamperedNoExif =
+    missingExif && tamperedProb !== null && tamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD;
+
   if (
     rawStatus === 'LIKELY_AUTHENTIC' ||
+    rawStatus === 'LIKELY_ORIGINAL' ||
     rawStatus === 'NEEDS_MANUAL_REVIEW' ||
+    rawStatus === 'POTENTIALLY_EDITED' ||
+    rawStatus === 'SUSPICIOUS' ||
     rawStatus === 'SUSPECTED_AI_GENERATED' ||
     rawStatus === 'SUSPECTED_TAMPERED' ||
     rawStatus === 'SUSPECTED_AI_AND_TAMPERED'
   ) {
     assessment = rawStatus as AssessmentLabel;
 
-    // Selaraskan data lama dengan ambang TAMPER_CRITICAL_THRESHOLD (0.85) dan TAMPER_REVIEW_THRESHOLD (0.78)
+    // Selaraskan data lama dengan ambang TAMPER_CRITICAL_THRESHOLD (0.85), TAMPER_REVIEW_THRESHOLD (0.78),
+    // serta aturan ketat tanpa EXIF (TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60)
     if (
       assessment === 'SUSPECTED_TAMPERED' &&
       (aiProb === null || aiProb < 0.75) &&
       tamperedProb !== null &&
       tamperedProb < TAMPER_CRITICAL_THRESHOLD
     ) {
-      assessment =
-        tamperedProb >= TAMPER_REVIEW_THRESHOLD || (aiProb !== null && aiProb >= 0.5)
+      assessment = hasTamperedNoExif
+        ? 'POTENTIALLY_EDITED'
+        : tamperedProb >= TAMPER_REVIEW_THRESHOLD || (aiProb !== null && aiProb >= 0.5)
           ? 'NEEDS_MANUAL_REVIEW'
           : 'LIKELY_AUTHENTIC';
     } else if (
@@ -560,7 +606,8 @@ export const mapAuthenticityToAssessment = (
     ) {
       assessment = 'SUSPECTED_AI_GENERATED';
     } else if (
-      assessment === 'NEEDS_MANUAL_REVIEW' &&
+      (assessment === 'NEEDS_MANUAL_REVIEW' || assessment === 'POTENTIALLY_EDITED' || assessment === 'SUSPICIOUS') &&
+      !hasTamperedNoExif &&
       (aiProb === null || aiProb < 0.5) &&
       tamperedProb !== null &&
       tamperedProb < TAMPER_REVIEW_THRESHOLD
@@ -574,7 +621,11 @@ export const mapAuthenticityToAssessment = (
       confidence = aiProb ?? 0.85;
     } else if (assessment === 'SUSPECTED_TAMPERED') {
       confidence = tamperedProb ?? TAMPER_CRITICAL_THRESHOLD;
-    } else if (assessment === 'NEEDS_MANUAL_REVIEW') {
+    } else if (
+      assessment === 'POTENTIALLY_EDITED' ||
+      assessment === 'SUSPICIOUS' ||
+      assessment === 'NEEDS_MANUAL_REVIEW'
+    ) {
       confidence = Math.max(aiProb ?? 0, tamperedProb ?? 0);
     } else {
       // LIKELY_AUTHENTIC: confidence reflects authenticity certainty
@@ -595,13 +646,26 @@ export const mapAuthenticityToAssessment = (
     }
   }
 
-  // Combine with strong EXIF / C2PA forensic stamps if present
+  // Combine with strong EXIF / C2PA forensic stamps and missing-EXIF tampered rule (>= 0.60)
   if (signals.includes('AI_METADATA_DETECTED') || signals.includes('AI_GENERATION_SOFTWARE_DETECTED')) {
     assessment =
       assessment === 'SUSPECTED_TAMPERED' || assessment === 'SUSPECTED_AI_AND_TAMPERED'
         ? 'SUSPECTED_AI_AND_TAMPERED'
         : 'SUSPECTED_AI_GENERATED';
     confidence = Math.max(confidence ?? 0, 0.99);
+  } else if (hasTamperedNoExif) {
+    if (
+      assessment === 'LIKELY_AUTHENTIC' ||
+      assessment === 'LIKELY_ORIGINAL' ||
+      assessment === 'LIKELY_CAMERA_CAPTURED' ||
+      assessment === 'NEEDS_MANUAL_REVIEW' ||
+      assessment === 'SUSPICIOUS' ||
+      assessment === 'INCONCLUSIVE' ||
+      assessment === 'UNAVAILABLE'
+    ) {
+      assessment = 'POTENTIALLY_EDITED';
+      confidence = tamperedProb;
+    }
   } else if (signals.includes('IMAGE_EDITING_SOFTWARE_DETECTED')) {
     if (assessment === 'LIKELY_AUTHENTIC') {
       assessment = 'NEEDS_MANUAL_REVIEW';

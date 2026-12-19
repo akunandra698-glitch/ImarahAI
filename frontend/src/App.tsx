@@ -15,6 +15,8 @@ import IncidentDetail from './pages/IncidentDetail';
 import AdminDashboard from './pages/AdminDashboard';
 import VerificationQueue from './pages/VerificationQueue';
 import Notifications from './pages/Notifications';
+import Priorities from './pages/Priorities';
+import Handling from './pages/Handling';
 
 const ProtectedRoute = ({ children, allowedRoles }: { children: React.ReactNode, allowedRoles?: string[] }) => {
   const { isAuthenticated, user } = useAuth();
@@ -74,6 +76,22 @@ function App() {
             element={
               <ProtectedRoute allowedRoles={['ADMIN', 'GOV_AGENCY']}>
                 <VerificationQueue />
+              </ProtectedRoute>
+            } 
+          />
+          <Route 
+            path="/dashboard/priorities" 
+            element={
+              <ProtectedRoute allowedRoles={['ADMIN', 'GOV_AGENCY']}>
+                <Priorities />
+              </ProtectedRoute>
+            } 
+          />
+          <Route 
+            path="/dashboard/handling" 
+            element={
+              <ProtectedRoute allowedRoles={['ADMIN', 'GOV_AGENCY']}>
+                <Handling />
               </ProtectedRoute>
             } 
           />

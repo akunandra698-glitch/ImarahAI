@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { createReport, getReportStatus, getAllReports, getReportById, updateReportStatus, deleteReport, getPendingAIReports, submitAIResult, createAutonomousReport, verifyReport, rejectReport, requestEvidence, getVerificationQueue, getEvidenceIntegrity } from '../controllers/reportController';
+import { getPrioritizedReports, getHandlingTickets, updateReportHandling, uploadHandlingAfterImageHandler } from '../controllers/handlingController';
 import { authenticate, authorize } from '../middlewares/authMiddleware';
 import { reportSubmissionLimiter, adminMutationLimiter } from '../middlewares/rateLimiters';
 import path from 'path';
@@ -108,19 +109,60 @@ router.get('/internal/pending-ai', requireInternalKey, getPendingAIReports);
 router.post('/internal/:id/ai-result', requireInternalKey, submitAIResult);
 router.post('/internal/cctv', requireInternalKey, createAutonomousReport);
 
+const afterImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_IMAGE_SIZE_BYTES, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const allowedImageTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (allowedImageTypes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Format foto bukti perbaikan tidak didukung. Gunakan JPG, PNG, atau WEBP (maks. 5 MB).'));
+    }
+  },
+});
+
+const afterImageUploadMiddleware = (req: Request, res: Response, next: NextFunction) => {
+  const handler = afterImageUpload.any();
+  handler(req, res, (err: any) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          message: 'Ukuran file foto bukti perbaikan maksimal 5 MB.',
+          code: 'IMAGE_TOO_LARGE',
+        });
+      }
+      return res.status(400).json({
+        message: err.message || 'Gagal memproses unggahan foto bukti perbaikan.',
+        code: 'UPLOAD_ERROR',
+      });
+    }
+    next();
+  });
+};
+
 // Protected endpoints (Government/Admin)
 router.get('/all', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getAllReports);
+router.get('/priorities', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getPrioritizedReports);
+router.get('/handling', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getHandlingTickets);
+router.get('/verification/queue', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getVerificationQueue);
+router.get('/evidence/:id/integrity', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getEvidenceIntegrity);
 router.get('/:id', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getReportById);
 router.put('/:id/status', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, updateReportStatus);
+router.patch('/:id/handling', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, updateReportHandling);
+router.post(
+  '/:id/handling/after-image',
+  authenticate,
+  authorize(['ADMIN', 'GOV_AGENCY']),
+  adminMutationLimiter,
+  afterImageUploadMiddleware,
+  uploadHandlingAfterImageHandler
+);
 router.delete('/:id', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, deleteReport);
 
 // Verification Endpoints
-router.get('/verification/queue', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getVerificationQueue);
 router.post('/:id/verify', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, verifyReport);
 router.post('/:id/reject', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, rejectReport);
 router.post('/:id/request-evidence', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, requestEvidence);
-
-// Evidence Integrity
-router.get('/evidence/:id/integrity', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), getEvidenceIntegrity);
 
 export default router;

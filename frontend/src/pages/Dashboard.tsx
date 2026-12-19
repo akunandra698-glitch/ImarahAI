@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { GovLayout } from '../components/layout/GovLayout';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
@@ -15,6 +15,7 @@ import { Alert, AlertTitle, AlertDescription } from '../components/ui/Alert';
 
 const Dashboard: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const { token, logout } = useAuth();
   const { toast } = useToast();
   const [incidents, setIncidents] = useState<any[]>([]);
@@ -27,6 +28,15 @@ const Dashboard: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [riskFilter, setRiskFilter] = useState('');
+
+  useEffect(() => {
+    const tab = new URLSearchParams(location.search).get('tab');
+    if (tab === 'prioritas') {
+      navigate('/dashboard/priorities', { replace: true });
+    } else if (tab === 'penanganan') {
+      navigate('/dashboard/handling', { replace: true });
+    }
+  }, [location.search, navigate]);
 
   useEffect(() => {
     if (token) {

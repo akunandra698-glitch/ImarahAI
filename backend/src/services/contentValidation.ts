@@ -5,6 +5,7 @@
  */
 
 export const DAMAGE_CLAIM_MIN_CONFIDENCE = 0.60;
+export const TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60;
 
 export type TextQualityStatus = 'VALID' | 'LOW_QUALITY' | 'SEMANTIC_MISMATCH';
 
@@ -260,6 +261,7 @@ export function evaluateVerificationGate(params: {
   hasAiMetadata: boolean;
   hasCameraExif: boolean;
   missingCameraExif: boolean;
+  tamperedProb?: number | null;
   maxVisionConfidence: number | null;
   confirmedDamageCount: number;
   visualContext?: VisualContextInput | null;
@@ -276,6 +278,7 @@ export function evaluateVerificationGate(params: {
     hasAiMetadata,
     hasCameraExif,
     missingCameraExif,
+    tamperedProb = null,
     maxVisionConfidence,
     confirmedDamageCount,
     visualContext = null,
@@ -301,6 +304,29 @@ export function evaluateVerificationGate(params: {
     overallAiAssessment === 'LIKELY_AI_GENERATED';
 
   const isUnverifiedSource = missingCameraExif || !hasCameraExif;
+  const isTamperedNoExif =
+    isUnverifiedSource &&
+    typeof tamperedProb === 'number' &&
+    tamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD;
+  const isPotentialOrSuspiciousEdit =
+    isTamperedNoExif ||
+    overallAiAssessment === 'POTENTIALLY_EDITED' ||
+    overallAiAssessment === 'SUSPICIOUS';
+
+  if (isTamperedNoExif) {
+    const tpPct = `${(tamperedProb! * 100).toFixed(1)}%`;
+    gateReasons.push(
+      `Foto tanpa metadata kamera EXIF terverifikasi dengan indikasi editan/manipulasi sebesar ${tpPct} (>= 60%) — tidak dapat dianggap asli/konsisten secara otomatis; wajib verifikasi manual.`
+    );
+  } else if (
+    overallAiAssessment === 'POTENTIALLY_EDITED' ||
+    overallAiAssessment === 'SUSPICIOUS'
+  ) {
+    gateReasons.push(
+      `Analisis keaslian citra menunjukkan potensi editan/manipulasi (${overallAiAssessment.replace(/_/g, ' ')}) — memerlukan tinjauan manual petugas.`
+    );
+  }
+
   const hasConfirmedDamage =
     !isVisualOutOfContext &&
     confirmedDamageCount > 0 &&
@@ -338,6 +364,9 @@ export function evaluateVerificationGate(params: {
     }
   } else if (textQuality.quality === 'LOW_QUALITY') {
     contentConsistency = 'LOW_QUALITY';
+  } else if (isPotentialOrSuspiciousEdit) {
+    // Foto tanpa EXIF dengan skor tampered >= 60% atau status POTENTIALLY_EDITED/SUSPICIOUS tidak boleh lolos CONSISTENT otomatis
+    contentConsistency = 'NEEDS_MANUAL_REVIEW';
   } else if (hasConfirmedDamage && textQuality.isDomainAligned) {
     contentConsistency = 'CONSISTENT';
   } else if (hasConfirmedDamage && textQuality.quality === 'VALID') {
@@ -382,13 +411,18 @@ export function evaluateVerificationGate(params: {
       );
     }
   } else if (
-    (isUnverifiedSource && (isLowDetectionConf || isBadContent)) ||
+    (isUnverifiedSource && (isLowDetectionConf || isBadContent || isTamperedNoExif)) ||
     isBadContent ||
     isSuspectedAi ||
+    isPotentialOrSuspiciousEdit ||
     textQuality.quality !== 'VALID'
   ) {
     gateAction = 'AUTO_HOLD';
-    if (isUnverifiedSource && isLowDetectionConf) {
+    if (isTamperedNoExif) {
+      gateReasons.push(
+        'Laporan ditahan di status NEEDS REVIEW karena foto tanpa EXIF menunjukkan indikasi editan/manipulasi (>= 60%); promosi risiko MEDIUM/HIGH dan routing otomatis dinonaktifkan hingga diverifikasi manual.'
+      );
+    } else if (isUnverifiedSource && isLowDetectionConf) {
       gateReasons.push(
         'Bukti tanpa EXIF kamera terverifikasi (Unverified Source) dengan confidence deteksi di bawah 60% — ditahan di status NEEDS REVIEW (risiko dibatasi LOW, tanpa routing otomatis).'
       );

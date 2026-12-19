@@ -231,13 +231,26 @@ export function evaluateEvidenceQuality(params: {
 
   // Aturan Ketat MISSING_CAMERA_EXIF:
   // Jika metadata kamera asli (EXIF) tidak ditemukan:
+  // - disertai indikasi tampered >= 60% atau POTENTIALLY_EDITED/SUSPICIOUS -> LOW
   // - disertai confidence deteksi rendah (< 60%) atau konten belum CONSISTENT -> LOW
   // - jika deteksi kuat (>= 60%) dan konten CONSISTENT -> maksimal MEDIUM (tidak boleh HIGH)
   const isMissingExif = missingCameraExif || !hasCameraExif;
+  const isTamperedNoExif =
+    isMissingExif && maxTamperedProb !== null && maxTamperedProb >= 0.6;
   if (isMissingExif) {
-    if (!hasStrongVision || contentConsistency !== 'CONSISTENT') {
+    if (
+      isTamperedNoExif ||
+      overallAiAssessment === 'POTENTIALLY_EDITED' ||
+      overallAiAssessment === 'SUSPICIOUS' ||
+      !hasStrongVision ||
+      contentConsistency !== 'CONSISTENT'
+    ) {
       return 'LOW';
     }
+    return 'MEDIUM';
+  }
+
+  if (overallAiAssessment === 'POTENTIALLY_EDITED' || overallAiAssessment === 'SUSPICIOUS') {
     return 'MEDIUM';
   }
 
@@ -303,6 +316,8 @@ export const runVerificationPipeline = async (reportId: string) => {
   let hasEditingSoftwareExif = false;
   let hasAiMetadata = false;
   let missingCameraExif = false;
+  let maxTamperedProb: number | null = null;
+  let maxAiGeneratedProb: number | null = null;
   let exifGpsDistanceKm: number | null = null;
 
   const aiAssessments: string[] = [];
@@ -386,6 +401,19 @@ export const runVerificationPipeline = async (reportId: string) => {
     }
 
     aiAssessments.push(aiImageResult.assessment as string);
+
+    if (
+      typeof aiImageResult.tamperedProb === 'number' &&
+      (maxTamperedProb === null || aiImageResult.tamperedProb > maxTamperedProb)
+    ) {
+      maxTamperedProb = aiImageResult.tamperedProb;
+    }
+    if (
+      typeof aiImageResult.aiGeneratedProb === 'number' &&
+      (maxAiGeneratedProb === null || aiImageResult.aiGeneratedProb > maxAiGeneratedProb)
+    ) {
+      maxAiGeneratedProb = aiImageResult.aiGeneratedProb;
+    }
 
     if (aiImageResult.signals?.includes('CAMERA_EXIF_PRESENT')) {
       hasCameraExif = true;
@@ -516,6 +544,7 @@ export const runVerificationPipeline = async (reportId: string) => {
     hasAiMetadata,
     hasCameraExif,
     missingCameraExif: missingCameraExif || !hasCameraExif,
+    tamperedProb: maxTamperedProb,
     maxVisionConfidence,
     confirmedDamageCount: allVisionDetections.length,
     visualContext: null as VisualContextInput | null,
@@ -539,6 +568,8 @@ export const runVerificationPipeline = async (reportId: string) => {
     maxVisionConfidence,
     visionDetectionCount: allVisionDetections.length,
     contentConsistency,
+    maxTamperedProb,
+    maxAiGeneratedProb,
     hasEditingSoftwareExif,
     hasAiMetadata,
     missingCameraExif: missingCameraExif || !hasCameraExif,
@@ -572,6 +603,7 @@ export const runVerificationPipeline = async (reportId: string) => {
   else if (evidenceQuality === 'LOW') verificationScore -= 25;
   if (overallAiAssessment === 'LIKELY_AUTHENTIC') verificationScore += 15;
   else if (overallAiAssessment.startsWith('SUSPECTED_')) verificationScore -= 30;
+  else if (overallAiAssessment === 'POTENTIALLY_EDITED' || overallAiAssessment === 'SUSPICIOUS') verificationScore -= 15;
   if (locationConsistency === 'CONSISTENT') verificationScore += 5;
   else if (locationConsistency === 'LOCATION_MISMATCH') verificationScore -= 20;
   if (contentConsistency === 'CONSISTENT') verificationScore += 5;
