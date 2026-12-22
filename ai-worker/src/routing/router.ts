@@ -4,9 +4,10 @@ export const runSmartRouting = (
   lat: number,
   lon: number,
   category: string = 'DRAINAGE',
-  blockedRouting: boolean = false
+  blockedRouting: boolean = false,
+  allowAdvisoryRouting: boolean = false
 ): string | null => {
-  if (blockedRouting || risk === 'UNDETERMINED') {
+  if (risk === 'UNDETERMINED' || (blockedRouting && !allowAdvisoryRouting)) {
     return null;
   }
   const lower = (finding || '').toLowerCase();

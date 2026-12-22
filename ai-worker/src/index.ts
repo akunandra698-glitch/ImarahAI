@@ -100,12 +100,23 @@ const processReports = async () => {
                    );
                    yoloFindingAddendum = `[AI Visual] Ditemukan: ${visionDetections.map((d) => `${d.class} (${Math.round(d.confidence * 100)}%)`).join(', ')}.`;
                  } else {
-                   const weakNote =
-                     weakDetections.length > 0
-                       ? ` (hanya kandidat lemah <60%: ${weakDetections.map((d) => `${d.class} ${Math.round(d.confidence * 100)}%`).join(', ')})`
-                       : '';
-                   console.log(`   [YOLO] No confirmed damage objects detected >= 60%${weakNote}.`);
-                   yoloFindingAddendum = `[AI Visual] Tidak ditemukan objek kerusakan infrastruktur di atas ambang minimum 60%${weakNote}.`;
+                   const weak40 = weakDetections.filter((d) => typeof d.confidence === 'number' && d.confidence >= 0.40);
+                   const evaluatedCount = (yoloOutput.modelsEvaluated || visualContext?.models_evaluated || []).length;
+                   const modelCountNote = evaluatedCount > 0 ? ` dari agregasi ${evaluatedCount} model aktif` : '';
+                   if (weak40.length > 0) {
+                     const weakList = weak40
+                       .map((d) => `${d.class} ${Math.round(d.confidence * 100)}% (${d.model || d.source_model || 'YOLO11'})`)
+                       .join(', ');
+                     console.log(`   [YOLO] No confirmed damage >= 60%, found ${weak40.length} consistent candidate(s) >= 40%: ${weakList}`);
+                     yoloFindingAddendum = `[AI Visual] Ditemukan ${weak40.length} kandidat indikasi visual (${weakList})${modelCountNote} di bawah ambang klaim otomatis 60% — menunggu verifikasi manual petugas.`;
+                   } else {
+                     const weakNote =
+                       weakDetections.length > 0
+                         ? ` (hanya kandidat lemah <40%: ${weakDetections.map((d) => `${d.class} ${Math.round(d.confidence * 100)}%`).join(', ')})`
+                         : '';
+                     console.log(`   [YOLO] No confirmed damage objects detected >= 60%${weakNote}.`);
+                     yoloFindingAddendum = `[AI Visual] Tidak ditemukan objek kerusakan infrastruktur di atas ambang minimum 60%${modelCountNote}${weakNote}.`;
+                   }
                  }
                } catch (yoloError: any) {
                  console.warn(`   [YOLO] Skipping vision analysis due to error: ${yoloError.message}`);
@@ -119,7 +130,7 @@ const processReports = async () => {
         
         const contextFinding = runDetection(report.description || '', category);
         const finding = `${yoloFindingAddendum} ${contextFinding}`.trim();
-        const cause = runDiagnosis(report.description || '', category, visionDetections, visualContext);
+        const cause = runDiagnosis(report.description || '', category, visionDetections, visualContext, weakDetections);
         
         const riskResult = assessRisk(
           report.description || '',
@@ -127,7 +138,8 @@ const processReports = async () => {
           visionDetections,
           authenticity,
           report.subcategory,
-          visualContext
+          visualContext,
+          weakDetections
         );
 
         const routing = runSmartRouting(
@@ -136,7 +148,8 @@ const processReports = async () => {
           report.latitude,
           report.longitude,
           category,
-          Boolean(riskResult.blockedRouting)
+          Boolean(riskResult.blockedRouting),
+          Boolean(riskResult.advisoryRoutingOnly)
         );
 
         let finalConfidence: number | null = null;

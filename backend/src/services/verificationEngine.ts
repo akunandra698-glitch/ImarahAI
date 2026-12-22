@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { runAiImageDetection, AiDetectionResult } from './aiImageDetector';
+import { runAiImageDetection, AiDetectionResult, isLocalForensicTriggered } from './aiImageDetector';
 import {
   DAMAGE_CLAIM_MIN_CONFIDENCE,
   evaluateVerificationGate,
@@ -161,6 +161,7 @@ export function evaluateEvidenceQuality(params: {
   hasEditingSoftwareExif?: boolean;
   hasAiMetadata?: boolean;
   missingCameraExif?: boolean;
+  hasLocalForensicAnomaly?: boolean;
 }): 'HIGH' | 'MEDIUM' | 'LOW' | 'UNKNOWN' {
   const {
     evidenceCount,
@@ -178,6 +179,7 @@ export function evaluateEvidenceQuality(params: {
     hasEditingSoftwareExif = false,
     hasAiMetadata = false,
     missingCameraExif = false,
+    hasLocalForensicAnomaly = false,
   } = params;
 
   if (evidenceCount === 0) return 'LOW';
@@ -250,7 +252,11 @@ export function evaluateEvidenceQuality(params: {
     return 'MEDIUM';
   }
 
-  if (overallAiAssessment === 'POTENTIALLY_EDITED' || overallAiAssessment === 'SUSPICIOUS') {
+  if (
+    hasLocalForensicAnomaly ||
+    overallAiAssessment === 'POTENTIALLY_EDITED' ||
+    overallAiAssessment === 'SUSPICIOUS'
+  ) {
     return 'MEDIUM';
   }
 
@@ -316,6 +322,8 @@ export const runVerificationPipeline = async (reportId: string) => {
   let hasEditingSoftwareExif = false;
   let hasAiMetadata = false;
   let missingCameraExif = false;
+  let hasLocalForensicAnomaly = false;
+  let localForensicSummary: string | null = null;
   let maxTamperedProb: number | null = null;
   let maxAiGeneratedProb: number | null = null;
   let exifGpsDistanceKm: number | null = null;
@@ -402,6 +410,13 @@ export const runVerificationPipeline = async (reportId: string) => {
 
     aiAssessments.push(aiImageResult.assessment as string);
 
+    if (isLocalForensicTriggered(aiImageResult.localForensics, aiImageResult.signals)) {
+      hasLocalForensicAnomaly = true;
+      if (!localForensicSummary && aiImageResult.localForensics?.summary_reasons?.length) {
+        localForensicSummary = aiImageResult.localForensics.summary_reasons.join(' ');
+      }
+    }
+
     if (
       typeof aiImageResult.tamperedProb === 'number' &&
       (maxTamperedProb === null || aiImageResult.tamperedProb > maxTamperedProb)
@@ -468,6 +483,7 @@ export const runVerificationPipeline = async (reportId: string) => {
       dominantSignal: aiImageResult.dominantSignal,
       indicatorMode: aiImageResult.indicatorMode,
       anomalyRegions: aiImageResult.anomalyRegions ?? [],
+      localForensics: aiImageResult.localForensics ?? null,
       aiGeneratedProb: aiImageResult.aiGeneratedProb ?? null,
       tamperedProb: aiImageResult.tamperedProb ?? null,
       models: aiImageResult.models ?? null,
@@ -545,6 +561,8 @@ export const runVerificationPipeline = async (reportId: string) => {
     hasCameraExif,
     missingCameraExif: missingCameraExif || !hasCameraExif,
     tamperedProb: maxTamperedProb,
+    hasLocalForensicAnomaly,
+    localForensicSummary,
     maxVisionConfidence,
     confirmedDamageCount: allVisionDetections.length,
     visualContext: null as VisualContextInput | null,
@@ -573,6 +591,7 @@ export const runVerificationPipeline = async (reportId: string) => {
     hasEditingSoftwareExif,
     hasAiMetadata,
     missingCameraExif: missingCameraExif || !hasCameraExif,
+    hasLocalForensicAnomaly,
   });
 
   // Catatan: biarkan report.status tetap CREATED di tahap pra-worker agar ai-worker tetap menjalankan YOLO & COCO negative-context filter;

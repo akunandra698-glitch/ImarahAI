@@ -10,6 +10,7 @@ export interface YoloDetection {
   bounding_box: { x1: number; y1: number; x2: number; y2: number } | null;
   inference_status: string;
   source_model?: string;
+  supporting_models?: string[];
 }
 
 export interface YoloAuthenticityModelResult {
@@ -32,6 +33,38 @@ export interface YoloAnomalyRegion {
   description: string;
 }
 
+export interface YoloLocalForensics {
+  copy_move?: {
+    detected: boolean;
+    score: number;
+    matched_pairs: number;
+    dominant_shift_pct?: [number, number] | null;
+    mean_similarity?: number;
+    mean_mae?: number;
+    near_damage_roi?: boolean;
+    method?: string;
+  };
+  multi_quality_ela?: {
+    score: number;
+    peak_z: number;
+    divergence_z: number;
+    roi_ela_ratio?: number;
+    qualities?: number[];
+    triggered: boolean;
+  };
+  noise_floor?: {
+    score: number;
+    triggered: boolean;
+    anomaly_type: string;
+    roi_noise_ratio?: number | null;
+    max_grid_ratio?: number;
+  };
+  combined_score: number;
+  triggered: boolean;
+  triggered_signals: string[];
+  summary_reasons: string[];
+}
+
 export interface YoloAuthenticity {
   status: string;
   image_analysis_label?: string;
@@ -43,23 +76,27 @@ export interface YoloAuthenticity {
   tampered_prob?: number | null;
   models?: Record<string, YoloAuthenticityModelResult>;
   anomaly_regions?: YoloAnomalyRegion[];
+  local_forensics?: YoloLocalForensics | null;
   error?: string;
 }
 
 export interface YoloVisualContext {
-  status: 'INFRASTRUCTURE_CONFIRMED' | 'OUT_OF_CONTEXT' | 'LOW_RELEVANCE' | string;
+  status: 'INFRASTRUCTURE_CONFIRMED' | 'WEAK_CANDIDATE_DETECTED' | 'OUT_OF_CONTEXT' | 'LOW_RELEVANCE' | string;
   is_out_of_context: boolean;
   reason?: string;
   negative_objects?: Array<{ class: string; confidence: number; area_ratio: number }>;
   max_damage_confidence?: number;
   confirmed_damage_count?: number;
+  weak_candidate_count?: number;
   claim_min_confidence?: number;
   sky_vegetation_ratio?: number;
+  models_evaluated?: string[];
 }
 
 export interface YoloInferenceOutput {
   detections: YoloDetection[];
   weakDetections?: YoloDetection[];
+  modelsEvaluated?: string[];
   visualContext: YoloVisualContext | null;
   authenticity: YoloAuthenticity | null;
 }
@@ -143,6 +180,10 @@ export function normalizeCategory(category: string, description: string): string
     combined.includes('genangan') ||
     combined.includes('puddle') ||
     combined.includes('saluran') ||
+    combined.includes('selokan') ||
+    combined.includes('got') ||
+    combined.includes('mampet') ||
+    combined.includes('tersumbat') ||
     combined.includes('gorong')
   ) {
     return 'DRAINAGE';
@@ -330,10 +371,17 @@ export const runYoloInferenceDetailed = async (
             );
           }
 
+          const modelsEvaluated: string[] = Array.isArray(result.models_evaluated)
+            ? result.models_evaluated
+            : Array.isArray(visualContext?.models_evaluated)
+              ? visualContext!.models_evaluated!
+              : [];
+
           if (result.inference_status === 'OUT_OF_CONTEXT' || visualContext?.is_out_of_context) {
             return resolve({
               detections: [],
               weakDetections: [],
+              modelsEvaluated,
               visualContext: visualContext || {
                 status: 'OUT_OF_CONTEXT',
                 is_out_of_context: true,
@@ -360,6 +408,7 @@ export const runYoloInferenceDetailed = async (
             return resolve({
               detections: [],
               weakDetections: rawWeak,
+              modelsEvaluated,
               visualContext,
               authenticity,
             });
@@ -382,6 +431,7 @@ export const runYoloInferenceDetailed = async (
           resolve({
             detections,
             weakDetections: [...rawWeak, ...extraWeak],
+            modelsEvaluated,
             visualContext,
             authenticity,
           });

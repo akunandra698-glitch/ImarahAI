@@ -5,7 +5,6 @@ import {
   LogOut, 
   LayoutDashboard, 
   Map as MapIcon, 
-  Video, 
   AlertTriangle,
   ClipboardList,
   Bell,
@@ -37,7 +36,6 @@ export const GovLayout: React.FC<GovLayoutProps> = ({ children, title, actions }
     { name: 'Antrean Verifikasi', path: '/dashboard/verification', icon: <FileSearch size={20} /> },
     { name: 'Prioritas', path: '/dashboard/priorities', icon: <AlertTriangle size={20} /> },
     { name: 'Penanganan', path: '/dashboard/handling', icon: <ClipboardList size={20} /> },
-    { name: 'CCTV Integrasi (Mock)', path: '/dashboard?tab=cctv', icon: <Video size={20} /> },
   ];
 
   const bottomNavItems = [

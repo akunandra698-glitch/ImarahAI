@@ -7,11 +7,13 @@ import {
   mapAuthenticityToAssessment,
   formatImageAnalysisSummary,
   runAiImageDetection,
+  isLocalForensicTriggered,
   TAMPER_NO_EXIF_REVIEW_THRESHOLD,
 } from '../services/aiImageDetector';
 import {
   DAMAGE_CLAIM_MIN_CONFIDENCE,
   evaluateVerificationGate,
+  resolveAdvisoryRoutingAgency,
   type VisualContextInput,
 } from '../services/contentValidation';
 import path from 'path';
@@ -279,6 +281,8 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
     const collectedSignals: string[] = [];
     let maxTamperedProb: number | null = null;
     let maxAiGeneratedProb: number | null = null;
+    let hasLocalForensicAnomaly = false;
+    let localForensicSummary: string | null = null;
     const realignedAssessments: string[] = [];
 
     for (const ev of report.evidence || []) {
@@ -316,6 +320,7 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
                 dominantSignal: liveAuth.dominantSignal,
                 indicatorMode: liveAuth.indicatorMode,
                 anomalyRegions: liveAuth.anomalyRegions ?? [],
+                localForensics: liveAuth.localForensics ?? null,
                 aiGeneratedProb: liveAuth.aiGeneratedProb ?? null,
                 tamperedProb: liveAuth.tamperedProb ?? null,
                 models: liveAuth.models ?? null,
@@ -396,6 +401,22 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
           maxAiGeneratedProb = evAiProb;
         }
 
+        const evLocalForensics = parsed.localForensics || parsed.local_forensics || null;
+        const evHasLocalForensicTrigger = isLocalForensicTriggered(evLocalForensics, evSignals);
+        if (evHasLocalForensicTrigger) {
+          hasLocalForensicAnomaly = true;
+          if (!localForensicSummary && Array.isArray(evLocalForensics?.summary_reasons) && evLocalForensics.summary_reasons.length > 0) {
+            localForensicSummary = evLocalForensics.summary_reasons.join(' ');
+          }
+        }
+
+        const evAnomalyRegions =
+          Array.isArray(parsed.anomalyRegions) && parsed.anomalyRegions.length > 0
+            ? parsed.anomalyRegions
+            : Array.isArray(parsed.anomaly_regions) && parsed.anomaly_regions.length > 0
+              ? parsed.anomaly_regions
+              : [];
+
         const evHasExif =
           ev.verification?.metadataStatus === 'EXIF_PRESENT' ||
           evSignals.includes('CAMERA_EXIF_PRESENT');
@@ -406,6 +427,19 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
           ev.verification?.aiGenerationAssessment ||
           report.verification?.aiGenerationAssessment ||
           'UNDETERMINED';
+
+        const needsLocalForensicRealign =
+          evHasLocalForensicTrigger &&
+          (effectiveEvStatus === 'LIKELY_AUTHENTIC' ||
+            effectiveEvStatus === 'LIKELY_ORIGINAL' ||
+            effectiveEvStatus === 'LIKELY_CAMERA_CAPTURED' ||
+            effectiveEvStatus === 'UNDETERMINED');
+
+        if (needsLocalForensicRealign) {
+          effectiveEvStatus = 'NEEDS_MANUAL_REVIEW';
+          parsed.status = 'NEEDS_MANUAL_REVIEW';
+          parsed.signals = Array.from(new Set(evSignals));
+        }
 
         const needsTamperedNoExifRealign =
           evMissingExif &&
@@ -424,33 +458,52 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
           parsed.signals = Array.from(new Set(evSignals));
         }
 
-        if (!parsed.imageAnalysisLabel || !parsed.imageAnalysisReason || needsTamperedNoExifRealign) {
+        if (
+          !parsed.imageAnalysisLabel ||
+          !parsed.imageAnalysisReason ||
+          needsTamperedNoExifRealign ||
+          needsLocalForensicRealign
+        ) {
           const summary = formatImageAnalysisSummary({
             assessment: effectiveEvStatus,
             aiGeneratedProb: evAiProb,
             tamperedProb: evTamperedProb,
             models: parsed.models ?? null,
-            anomalyRegions: parsed.anomalyRegions ?? [],
+            anomalyRegions: evAnomalyRegions,
+            localForensics: evLocalForensics,
             signals: Array.from(new Set(evSignals)),
           });
-          parsed = { ...parsed, ...summary, status: effectiveEvStatus, signals: Array.from(new Set(evSignals)) };
+          parsed = {
+            ...parsed,
+            ...summary,
+            status: effectiveEvStatus,
+            anomalyRegions: evAnomalyRegions,
+            localForensics: evLocalForensics,
+            signals: Array.from(new Set(evSignals)),
+          };
+        } else {
+          parsed.anomalyRegions = evAnomalyRegions;
+          parsed.localForensics = evLocalForensics;
         }
 
-        if (needsTamperedNoExifRealign && ev.verification) {
-          ev.verification.aiGenerationAssessment = 'POTENTIALLY_EDITED';
-          ev.verification.detectorConfidence = evTamperedProb;
+        if ((needsTamperedNoExifRealign || needsLocalForensicRealign) && ev.verification) {
+          const realignedConf = needsTamperedNoExifRealign
+            ? evTamperedProb
+            : Math.max(evTamperedProb ?? 0, Number(evLocalForensics?.combined_score) || 0.6);
+          ev.verification.aiGenerationAssessment = effectiveEvStatus;
+          ev.verification.detectorConfidence = realignedConf;
           const updatedJson = JSON.stringify(parsed);
           ev.verification.contentConsistency = updatedJson;
           await prisma.evidenceVerification
             .update({
               where: { id: ev.verification.id },
               data: {
-                aiGenerationAssessment: 'POTENTIALLY_EDITED',
-                detectorConfidence: evTamperedProb,
+                aiGenerationAssessment: effectiveEvStatus,
+                detectorConfidence: realignedConf,
                 contentConsistency: updatedJson,
               },
             })
-            .catch(() => {});
+            .catch(() => { });
         }
 
         if (effectiveEvStatus) {
@@ -520,8 +573,11 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         hasCameraExif,
         missingCameraExif: !hasCameraExif,
         tamperedProb: maxTamperedProb,
+        hasLocalForensicAnomaly,
+        localForensicSummary,
         maxVisionConfidence: maxVisionConf,
         confirmedDamageCount: confirmedDetectionCount,
+        weakDetections: allWeak,
         visualContext: storedVisualContext,
         hasDuplicates,
         allEvidenceValid: (report.evidence || []).length > 0,
@@ -544,6 +600,7 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         hasEditingSoftwareExif,
         hasAiMetadata,
         missingCameraExif: !hasCameraExif,
+        hasLocalForensicAnomaly,
       });
 
       const verifUpdates: Record<string, any> = {};
@@ -565,7 +622,7 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
             where: { id: report.verification.id },
             data: verifUpdates,
           })
-          .catch(() => {});
+          .catch(() => { });
       }
 
       // Sinkronkan laporan lama yang belum diverifikasi manusia apabila melanggar gate penahanan/penolakan
@@ -586,31 +643,53 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
             aiRoutingRecommend: null,
             aiRecommendations: JSON.stringify([]),
           });
-        } else if (
-          gate.gateAction === 'AUTO_HOLD' &&
-          (report.status !== 'NEEDS_REVIEW' ||
-            report.aiRiskLevel === 'MEDIUM' ||
-            report.aiRiskLevel === 'HIGH' ||
-            report.aiRiskLevel === 'CRITICAL' ||
-            report.aiRoutingRecommend)
-        ) {
-          report.status = 'NEEDS_REVIEW';
-          report.verificationStatus = 'REVIEW_REQUIRED';
-          report.aiRiskLevel = 'LOW';
-          report.aiPriority = 'UNASSIGNED';
-          report.aiRoutingRecommend = null;
-          report.aiRecommendations = JSON.stringify([]);
-          Object.assign(reportUpdates, {
-            status: 'NEEDS_REVIEW',
-            verificationStatus: 'REVIEW_REQUIRED',
-            aiRiskLevel: 'LOW',
-            aiPriority: 'UNASSIGNED',
-            aiRoutingRecommend: null,
-            aiRecommendations: JSON.stringify([]),
-          });
+        } else if (gate.gateAction === 'AUTO_HOLD') {
+          const targetHoldRisk = gate.preserveDrainageRisk
+            ? !report.aiRiskLevel ||
+              report.aiRiskLevel === 'LOW' ||
+              report.aiRiskLevel === 'UNDETERMINED'
+              ? 'MEDIUM'
+              : report.aiRiskLevel
+            : report.aiRiskLevel === 'MEDIUM' ||
+              report.aiRiskLevel === 'HIGH' ||
+              report.aiRiskLevel === 'CRITICAL'
+              ? 'LOW'
+              : report.aiRiskLevel || 'LOW';
+
+          const targetHoldRouting = gate.advisoryRoutingOnly
+            ? report.aiRoutingRecommend ||
+            gate.advisoryRoutingAgency ||
+            resolveAdvisoryRoutingAgency(
+              report.category || report.aiCategory,
+              report.description,
+              allWeak,
+              report.aiRoutingRecommend
+            )
+            : null;
+
+          if (
+            report.status !== 'NEEDS_REVIEW' ||
+            report.aiRiskLevel !== targetHoldRisk ||
+            report.aiRoutingRecommend !== targetHoldRouting
+          ) {
+            report.status = 'NEEDS_REVIEW';
+            report.verificationStatus = 'REVIEW_REQUIRED';
+            report.aiRiskLevel = targetHoldRisk;
+            report.aiPriority = 'UNASSIGNED';
+            report.aiRoutingRecommend = targetHoldRouting;
+            report.aiRecommendations = JSON.stringify([]);
+            Object.assign(reportUpdates, {
+              status: 'NEEDS_REVIEW',
+              verificationStatus: 'REVIEW_REQUIRED',
+              aiRiskLevel: targetHoldRisk,
+              aiPriority: 'UNASSIGNED',
+              aiRoutingRecommend: targetHoldRouting,
+              aiRecommendations: JSON.stringify([]),
+            });
+          }
         }
         if (Object.keys(reportUpdates).length > 0) {
-          await prisma.report.update({ where: { id: report.id }, data: reportUpdates }).catch(() => {});
+          await prisma.report.update({ where: { id: report.id }, data: reportUpdates }).catch(() => { });
         }
       }
 
@@ -620,8 +699,18 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         textQuality: gate.textQuality,
         visualContext: storedVisualContext,
         weakDetections: allWeak,
+        consistentWeakDetections: gate.consistentWeakDetections,
+        weakEvidenceSummary: gate.weakEvidenceSummary,
+        modelsEvaluated: Array.isArray((storedVisualContext as any)?.models_evaluated)
+          ? (storedVisualContext as any).models_evaluated
+          : [],
         blockAutoRouting: gate.blockAutoRouting,
+        advisoryRoutingOnly: gate.advisoryRoutingOnly,
+        advisoryRoutingAgency:
+          gate.advisoryRoutingAgency ||
+          (gate.advisoryRoutingOnly ? report.aiRoutingRecommend || null : null),
         blockMediumHighRisk: gate.blockMediumHighRisk,
+        preserveDrainageRisk: gate.preserveDrainageRisk,
       };
     }
 
@@ -735,7 +824,7 @@ export const deleteReport = async (req: Request, res: Response): Promise<any> =>
             .delete({
               where: { id: parentIncidentId },
             })
-            .catch(() => {});
+            .catch(() => { });
         } else {
           const parentInc = await tx.incident.findUnique({ where: { id: parentIncidentId } });
           if (parentInc) {
@@ -755,6 +844,102 @@ export const deleteReport = async (req: Request, res: Response): Promise<any> =>
   } catch (error) {
     console.error('[deleteReport] Error:', error);
     res.status(500).json({ message: 'Gagal menghapus laporan', error });
+  }
+};
+
+/**
+ * DELETE /api/reports/all (ADMIN ONLY)
+ * Safely deletes all reports, incidents, dependent child records, orphan report/incident notifications,
+ * and cleans up associated local media files in backend/uploads without failing on missing files.
+ */
+export const deleteAllReports = async (req: Request, res: Response): Promise<any> => {
+  try {
+    const [evidences, reportsWithAfterImg] = await Promise.all([
+      prisma.reportEvidence.findMany({ select: { fileUrl: true } }),
+      prisma.report.findMany({
+        where: { afterImageUrl: { not: null } },
+        select: { afterImageUrl: true },
+      }),
+    ]);
+
+    const fileUrlSet = new Set<string>();
+    for (const ev of evidences) {
+      if (ev.fileUrl) fileUrlSet.add(ev.fileUrl);
+    }
+    for (const rep of reportsWithAfterImg) {
+      if (rep.afterImageUrl) fileUrlSet.add(rep.afterImageUrl);
+    }
+
+    const txResult = await prisma.$transaction(
+      async (tx) => {
+        const visionDel = await tx.aiVisionDetection.deleteMany({});
+        const evVerifDel = await tx.evidenceVerification.deleteMany({});
+        const repVerifDel = await tx.reportVerification.deleteMany({});
+        const evidenceDel = await tx.reportEvidence.deleteMany({});
+        const auditDel = await tx.incidentAuditLog.deleteMany({});
+        const reportDel = await tx.report.deleteMany({});
+        const incidentDel = await tx.incident.deleteMany({});
+        const notifDel = await tx.notification.deleteMany({
+          where: {
+            OR: [
+              { link: { startsWith: '/dashboard/report/' } },
+              { link: { startsWith: '/dashboard/incident/' } },
+            ],
+          },
+        });
+
+        return {
+          deletedReports: reportDel.count,
+          deletedIncidents: incidentDel.count,
+          deletedEvidenceRecords: evidenceDel.count,
+          deletedVisionDetections: visionDel.count,
+          deletedReportVerifications: repVerifDel.count,
+          deletedEvidenceVerifications: evVerifDel.count,
+          deletedAuditLogs: auditDel.count,
+          deletedNotifications: notifDel.count,
+        };
+      },
+      { maxWait: 10000, timeout: 30000 }
+    );
+
+    // Clean up physical media files strictly inside backend/uploads/ (non-fatal if already missing or remote URL)
+    const backendRoot = path.resolve(__dirname, '../..');
+    const uploadsDir = path.resolve(backendRoot, 'uploads');
+    let deletedFiles = 0;
+    let skippedOrMissingFiles = 0;
+
+    for (const rawUrl of fileUrlSet) {
+      if (!rawUrl || /^https?:\/\//i.test(rawUrl)) {
+        skippedOrMissingFiles++;
+        continue;
+      }
+      try {
+        const cleanRel = rawUrl.replace(/^[\/\\]+/, '');
+        const diskPath = path.resolve(backendRoot, cleanRel);
+        if (diskPath.startsWith(uploadsDir + path.sep) && fs.existsSync(diskPath)) {
+          fs.unlinkSync(diskPath);
+          deletedFiles++;
+        } else {
+          skippedOrMissingFiles++;
+        }
+      } catch (fileErr) {
+        skippedOrMissingFiles++;
+        console.warn(`[deleteAllReports] Failed to unlink media file ${rawUrl}:`, fileErr);
+      }
+    }
+
+    res.json({
+      message: 'Seluruh laporan dan insiden berhasil dihapus.',
+      ...txResult,
+      deletedFiles,
+      skippedOrMissingFiles,
+    });
+  } catch (error) {
+    console.error('[deleteAllReports] Error:', error);
+    res.status(500).json({
+      message: 'Gagal menghapus seluruh laporan dan insiden.',
+      details: formatErrorDetails(error),
+    });
   }
 };
 
@@ -995,18 +1180,18 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
       const visionDetections: any[] = isVisualOutOfContext
         ? []
         : rawVisionDetections.filter(
-            (det: any) => typeof det?.confidence === 'number' && det.confidence >= DAMAGE_CLAIM_MIN_CONFIDENCE
-          );
+          (det: any) => typeof det?.confidence === 'number' && det.confidence >= DAMAGE_CLAIM_MIN_CONFIDENCE
+        );
       const weakDetections: any[] = isVisualOutOfContext
         ? []
         : [
-            ...incomingWeakDetections.filter(
-              (det: any) => typeof det?.confidence === 'number' && det.confidence >= 0.35 && det.confidence < DAMAGE_CLAIM_MIN_CONFIDENCE
-            ),
-            ...rawVisionDetections.filter(
-              (det: any) => typeof det?.confidence === 'number' && det.confidence >= 0.35 && det.confidence < DAMAGE_CLAIM_MIN_CONFIDENCE
-            ),
-          ];
+          ...incomingWeakDetections.filter(
+            (det: any) => typeof det?.confidence === 'number' && det.confidence >= 0.35 && det.confidence < DAMAGE_CLAIM_MIN_CONFIDENCE
+          ),
+          ...rawVisionDetections.filter(
+            (det: any) => typeof det?.confidence === 'number' && det.confidence >= 0.35 && det.confidence < DAMAGE_CLAIM_MIN_CONFIDENCE
+          ),
+        ];
 
       if (report.evidence.length > 0) {
         const evidenceId = report.evidence[0].id;
@@ -1158,6 +1343,65 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         overallAiAssessment = 'POTENTIALLY_EDITED';
       }
 
+      let existingParsedEv: any = {};
+      if (report.evidence.length > 0) {
+        const rawFirstEv = report.evidence[0].verification?.contentConsistency;
+        if (typeof rawFirstEv === 'string' && rawFirstEv.trim().startsWith('{')) {
+          try {
+            existingParsedEv = JSON.parse(rawFirstEv);
+          } catch {
+            existingParsedEv = {};
+          }
+        }
+      }
+
+      const incomingLocalForensics =
+        mappedAuthResult?.localForensics || authenticity?.local_forensics || null;
+      const existingLocalForensics =
+        existingParsedEv?.localForensics || existingParsedEv?.local_forensics || null;
+      const resolvedLocalForensics =
+        incomingLocalForensics &&
+          (incomingLocalForensics.triggered ||
+            incomingLocalForensics.copy_move?.detected ||
+            incomingLocalForensics.copy_move?.method ||
+            !existingLocalForensics?.triggered)
+          ? incomingLocalForensics
+          : existingLocalForensics || incomingLocalForensics || null;
+
+      const incomingAnomalyRegions =
+        Array.isArray(mappedAuthResult?.anomalyRegions) && mappedAuthResult.anomalyRegions.length > 0
+          ? mappedAuthResult.anomalyRegions
+          : Array.isArray(authenticity?.anomaly_regions) && authenticity.anomaly_regions.length > 0
+            ? authenticity.anomaly_regions
+            : [];
+      const existingAnomalyRegions = Array.isArray(existingParsedEv?.anomalyRegions)
+        ? existingParsedEv.anomalyRegions
+        : Array.isArray(existingParsedEv?.anomaly_regions)
+          ? existingParsedEv.anomaly_regions
+          : [];
+      const resolvedAnomalyRegions =
+        incomingAnomalyRegions.length > 0 ? incomingAnomalyRegions : existingAnomalyRegions;
+
+      const hasLocalForensicAnomaly = isLocalForensicTriggered(
+        resolvedLocalForensics,
+        effectiveSignals
+      );
+      if (
+        hasLocalForensicAnomaly &&
+        (overallAiAssessment === 'LIKELY_AUTHENTIC' ||
+          overallAiAssessment === 'LIKELY_ORIGINAL' ||
+          overallAiAssessment === 'LIKELY_CAMERA_CAPTURED' ||
+          overallAiAssessment === 'UNDETERMINED')
+      ) {
+        overallAiAssessment = 'NEEDS_MANUAL_REVIEW';
+      }
+
+      const localForensicSummary =
+        Array.isArray(resolvedLocalForensics?.summary_reasons) &&
+          resolvedLocalForensics.summary_reasons.length > 0
+          ? resolvedLocalForensics.summary_reasons.join(' ')
+          : null;
+
       // 4. Evaluasi Kualitas Teks, Konsistensi Konten, & Gate Auto-Hold / Auto-Reject SEBELUM clustering/routing
       const gateDecision = evaluateVerificationGate({
         description: report.description,
@@ -1169,8 +1413,11 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         hasCameraExif,
         missingCameraExif,
         tamperedProb: resolvedTamperedProb,
+        hasLocalForensicAnomaly,
+        localForensicSummary,
         maxVisionConfidence,
         confirmedDamageCount: visionDetections.length,
+        weakDetections,
         visualContext,
         hasDuplicates,
         allEvidenceValid,
@@ -1195,41 +1442,60 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         hasEditingSoftwareExif,
         hasAiMetadata,
         missingCameraExif,
+        hasLocalForensicAnomaly,
       });
 
       // Simpan detail authenticity + visualContext + weakDetections + gateSummary pada EvidenceVerification
+      // (pertahankan sinyal forensik lokal & blok anomali non-kosong agar tidak tertimpa nilai default)
       if (report.evidence.length > 0) {
         const firstEv = report.evidence[0];
-        let existingParsedEv: any = {};
-        if (typeof firstEv.verification?.contentConsistency === 'string' && firstEv.verification.contentConsistency.trim().startsWith('{')) {
-          try {
-            existingParsedEv = JSON.parse(firstEv.verification.contentConsistency);
-          } catch {
-            existingParsedEv = {};
-          }
-        }
+        const mergedSummary =
+          mappedAuthResult || hasLocalForensicAnomaly
+            ? formatImageAnalysisSummary({
+              assessment: overallAiAssessment,
+              aiGeneratedProb: resolvedAiProb ?? existingParsedEv?.aiGeneratedProb ?? null,
+              tamperedProb: resolvedTamperedProb ?? existingParsedEv?.tamperedProb ?? null,
+              models: mappedAuthResult?.models ?? authenticity?.models ?? existingParsedEv?.models ?? null,
+              anomalyRegions: resolvedAnomalyRegions,
+              localForensics: resolvedLocalForensics,
+              signals: effectiveSignals,
+              pythonReason:
+                mappedAuthResult && overallAiAssessment === mappedAuthResult.assessment && !hasLocalForensicAnomaly
+                  ? mappedAuthResult.imageAnalysisReason
+                  : undefined,
+            })
+            : null;
         const authenticityDetailsJson = JSON.stringify({
           ...existingParsedEv,
-          ...(mappedAuthResult
+          ...(mappedAuthResult || mergedSummary
             ? {
-                status: overallAiAssessment,
-                imageAnalysisLabel: mappedAuthResult.imageAnalysisLabel,
-                imageAnalysisSublabel: mappedAuthResult.imageAnalysisSublabel,
-                imageAnalysisReason: mappedAuthResult.imageAnalysisReason,
-                dominantSignal: mappedAuthResult.dominantSignal,
-                indicatorMode: mappedAuthResult.indicatorMode,
-                anomalyRegions: mappedAuthResult.anomalyRegions ?? authenticity?.anomaly_regions ?? [],
-                aiGeneratedProb: mappedAuthResult.aiGeneratedProb ?? null,
-                tamperedProb: mappedAuthResult.tamperedProb ?? null,
-                models: mappedAuthResult.models ?? authenticity?.models ?? null,
-              }
-            : { status: overallAiAssessment }),
+              status: overallAiAssessment,
+              imageAnalysisLabel: mergedSummary?.imageAnalysisLabel ?? mappedAuthResult?.imageAnalysisLabel,
+              imageAnalysisSublabel: mergedSummary?.imageAnalysisSublabel ?? mappedAuthResult?.imageAnalysisSublabel,
+              imageAnalysisReason: mergedSummary?.imageAnalysisReason ?? mappedAuthResult?.imageAnalysisReason,
+              dominantSignal: mergedSummary?.dominantSignal ?? mappedAuthResult?.dominantSignal,
+              indicatorMode: mergedSummary?.indicatorMode ?? mappedAuthResult?.indicatorMode,
+              anomalyRegions: resolvedAnomalyRegions,
+              localForensics: resolvedLocalForensics,
+              aiGeneratedProb: resolvedAiProb ?? existingParsedEv?.aiGeneratedProb ?? null,
+              tamperedProb: resolvedTamperedProb ?? existingParsedEv?.tamperedProb ?? null,
+              models: mappedAuthResult?.models ?? authenticity?.models ?? existingParsedEv?.models ?? null,
+            }
+            : {
+              status: overallAiAssessment,
+              anomalyRegions: resolvedAnomalyRegions,
+              localForensics: resolvedLocalForensics,
+            }),
           signals: effectiveSignals,
           visualContext,
           weakDetections: weakDetections.map((d: any) => ({
             class: d.class,
             confidence: d.confidence,
             model: d.model || d.source_model || 'YOLO11',
+            boundingBox: d.bounding_box ?? d.boundingBox ?? null,
+            ...(Array.isArray(d.supporting_models) && d.supporting_models.length > 0
+              ? { supportingModels: d.supporting_models }
+              : {}),
           })),
           textQuality: gateDecision.textQuality,
           gateAction: gateDecision.gateAction,
@@ -1254,10 +1520,10 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
             aiGenerationAssessment: overallAiAssessment,
             ...(mappedAuthResult
               ? {
-                  detectorName: mappedAuthResult.model,
-                  detectorVersion: mappedAuthResult.modelVersion,
-                  detectorConfidence: mappedAuthResult.confidence,
-                }
+                detectorName: mappedAuthResult.model,
+                detectorVersion: mappedAuthResult.modelVersion,
+                detectorConfidence: mappedAuthResult.confidence,
+              }
               : {}),
           },
         });
@@ -1279,14 +1545,35 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         effectiveReportStatus = 'REJECTED';
         effectiveAnalysis = `[AUTO-REJECT GATE] Laporan ditolak otomatis dan tidak dirutekan ke instansi.\nAlasan:\n- ${gateDecision.gateReasons.join('\n- ')}\n\n${analysisString}`;
       } else if (gateDecision.gateAction === 'AUTO_HOLD') {
-        if (effectiveRisk === 'MEDIUM' || effectiveRisk === 'HIGH' || effectiveRisk === 'CRITICAL') {
+        if (gateDecision.preserveDrainageRisk) {
+          if (effectiveRisk === 'LOW' || effectiveRisk === 'UNDETERMINED') {
+            effectiveRisk = 'MEDIUM';
+          }
+        } else if (
+          gateDecision.blockMediumHighRisk &&
+          (effectiveRisk === 'MEDIUM' || effectiveRisk === 'HIGH' || effectiveRisk === 'CRITICAL')
+        ) {
           effectiveRisk = 'LOW';
         }
         effectivePriority = 'UNASSIGNED';
-        effectiveRouting = null;
+        effectiveRouting = gateDecision.advisoryRoutingOnly
+          ? effectiveRouting ||
+          gateDecision.advisoryRoutingAgency ||
+          resolveAdvisoryRoutingAgency(
+            report.category || category,
+            report.description,
+            weakDetections,
+            routing_recommendation
+          )
+          : null;
         effectiveRecommendations = JSON.stringify([]);
         effectiveReportStatus = 'NEEDS_REVIEW';
-        effectiveAnalysis = `[AUTO-HOLD GATE] Laporan ditahan di status NEEDS REVIEW (risiko dibatasi LOW, routing otomatis dinonaktifkan).\nAlasan:\n- ${gateDecision.gateReasons.join('\n- ')}\n\n${analysisString}`;
+        const holdHeadline = gateDecision.preserveDrainageRisk
+          ? `[AUTO-HOLD GATE] Laporan ditahan di status NEEDS REVIEW (risiko ${effectiveRisk} mengikuti konteks drainase/banjir; kualitas bukti diturunkan terpisah; saran Smart Routing berstatus Menunggu Verifikasi).`
+          : gateDecision.advisoryRoutingOnly
+            ? `[AUTO-HOLD GATE] Laporan ditahan di status NEEDS REVIEW (risiko dibatasi ${effectiveRisk}; saran Smart Routing berstatus Menunggu Verifikasi).`
+            : `[AUTO-HOLD GATE] Laporan ditahan di status NEEDS REVIEW (risiko dibatasi LOW, routing otomatis dinonaktifkan).`;
+        effectiveAnalysis = `${holdHeadline}\nAlasan:\n- ${gateDecision.gateReasons.join('\n- ')}\n\n${analysisString}`;
       }
 
       // 6. Cluster & Create/Update Incident HANYA jika lolos gate (bukan AUTO_REJECT dan bukan AUTO_HOLD standalone)

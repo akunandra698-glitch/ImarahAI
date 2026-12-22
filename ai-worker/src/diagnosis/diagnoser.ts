@@ -5,7 +5,8 @@ export const runDiagnosis = (
   description: string,
   category: string = 'DRAINAGE',
   detections: YoloDetection[] = [],
-  visualContext: YoloVisualContext | null = null
+  visualContext: YoloVisualContext | null = null,
+  weakDetections: YoloDetection[] = []
 ): string => {
   const textEval = evaluateTextQuality(description, category);
   if (visualContext?.is_out_of_context || (textEval.quality !== 'VALID' && detections.length === 0)) {
@@ -15,6 +16,9 @@ export const runDiagnosis = (
   const lower = (description || '').toLowerCase();
   const cat = (category || 'DRAINAGE').toUpperCase();
   const detectedClasses = detections.map((d) => (d.class || '').toLowerCase());
+  const weakClasses = (weakDetections || [])
+    .filter((d) => typeof d.confidence === 'number' && d.confidence >= 0.40)
+    .map((d) => (d.class || '').toLowerCase());
 
   if (cat === 'ROAD' || cat === 'INFRASTRUCTURE') {
     if (detectedClasses.some((c) => c.includes('pothole'))) {
@@ -93,6 +97,15 @@ export const runDiagnosis = (
   }
   if (lower.includes('lumpur') || lower.includes('tanah')) {
     return 'Sedimentasi lumpur tebal yang mengurangi volume tampung saluran.';
+  }
+  if (lower.includes('mampet') || lower.includes('tersumbat') || lower.includes('selokan') || lower.includes('got')) {
+    if (weakClasses.some((c) => c.includes('flood') || c.includes('banjir') || c.includes('puddle'))) {
+      return 'Indikasi penyumbatan saluran/selokan oleh sampah atau sedimen yang memicu genangan/luapan air (didukung kandidat deteksi visual drainase < 60%; menunggu konfirmasi petugas).';
+    }
+    return 'Indikasi penyumbatan penampang saluran/selokan oleh sampah padat atau sedimen yang menghambat aliran air.';
+  }
+  if (weakClasses.some((c) => c.includes('flood') || c.includes('banjir') || c.includes('puddle'))) {
+    return 'Indikasi genangan atau hambatan aliran drainase terdeteksi pada kandidat visual (< 60%); diperlukan konfirmasi lapangan/petugas.';
   }
   if (lower.includes('hujan') || lower.includes('deras')) {
     return 'Kapasitas drainase eksisting tidak memadai untuk menampung curah hujan tinggi.';

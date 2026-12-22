@@ -11,6 +11,7 @@ export interface RiskAssessmentResult {
   reasons: string[];
   recommendations: string[];
   blockedRouting?: boolean;
+  advisoryRoutingOnly?: boolean;
   gateAction?: 'ALLOW' | 'AUTO_HOLD' | 'AUTO_REJECT';
   textQuality?: TextQualityResult;
 }
@@ -156,7 +157,8 @@ export const assessRisk = (
   detections: YoloDetection[] = [],
   authenticity: YoloAuthenticity | null = null,
   subcategory?: string | null,
-  visualContext: YoloVisualContext | null = null
+  visualContext: YoloVisualContext | null = null,
+  weakDetections: YoloDetection[] = []
 ): RiskAssessmentResult => {
   const lower = `${description || ''} ${subcategory || ''}`.toLowerCase();
   const cat = (category || 'DRAINAGE').toUpperCase();
@@ -194,9 +196,17 @@ export const assessRisk = (
   const confirmedDetections = (detections || []).filter(
     (det) => typeof det.confidence === 'number' && det.confidence >= DAMAGE_CLAIM_MIN_CONFIDENCE
   );
+  const weakCandidates40 = [
+    ...(weakDetections || []),
+    ...(detections || []).filter(
+      (det) => typeof det.confidence === 'number' && det.confidence >= 0.40 && det.confidence < DAMAGE_CLAIM_MIN_CONFIDENCE
+    ),
+  ].filter((det) => typeof det.confidence === 'number' && det.confidence >= 0.40);
+
   const rawMaxConfidence = Math.max(
     0,
     ...(detections || []).map((d) => (typeof d.confidence === 'number' ? d.confidence : 0)),
+    ...weakCandidates40.map((d) => (typeof d.confidence === 'number' ? d.confidence : 0)),
     typeof visualContext?.max_damage_confidence === 'number' ? visualContext.max_damage_confidence : 0
   );
 
@@ -346,23 +356,81 @@ export const assessRisk = (
     reasons.push('Deskripsi mengindikasikan kerusakan berskala ringan/kosmetik');
   }
 
-  // Jika tidak ada deteksi kerusakan visual di atas ambang >= 0.60, JANGAN promosikan ke MEDIUM/HIGH secara otomatis
-  if (defectCount === 0) {
-    score = Math.min(score === 0 ? 22 : score, 38);
-    reasons.push(
-      `Tidak ditemukan deteksi kerusakan visual di atas ambang minimum ${Math.round(
-        DAMAGE_CLAIM_MIN_CONFIDENCE * 100
-      )}% (skor tertinggi: ${Math.round(rawMaxConfidence * 100)}%) — risiko dibatasi LOW hingga diverifikasi manual.`
+  const isDrainageFloodContext =
+    cat.includes('DRAINAGE') ||
+    cat.includes('DRAINASE') ||
+    cat.includes('FLOOD') ||
+    cat.includes('BANJIR') ||
+    /\b(selokan|drainase|drain|got|gorong|saluran|banjir|genangan|mampet|tersumbat|meluap|flood|puddle|clogged_drainage)\b/i.test(
+      lower
     );
+  const consistentDrainageWeak = isDrainageFloodContext
+    ? weakCandidates40.filter((d) =>
+        /(flood|banjir|puddle|water|stagnation|debris|obstacle|buckling|crack|hole|joint|utility|drain|rubbish)/i.test(
+          d.class || ''
+        )
+      )
+    : [];
+
+  let gateAction: 'ALLOW' | 'AUTO_HOLD' | 'AUTO_REJECT' = 'ALLOW';
+  let blockedRouting = false;
+  let advisoryRoutingOnly = false;
+
+  // Jika tidak ada deteksi kerusakan visual di atas ambang >= 0.60:
+  // - Untuk konteks DRAINAGE/banjir valid yang memiliki kandidat konsisten >= 40% atau indikasi penyumbatan/banjir,
+  //   jangan paksa turunkan risiko menjadi LOW; pertahankan risiko operasional kontekstual (MEDIUM/HIGH) sambil menahan di AUTO_HOLD dengan saran Smart Routing.
+  // - Untuk kategori non-drainase lainnya, batasi risiko ke LOW hingga diverifikasi manual.
+  if (defectCount === 0) {
+    if (
+      isDrainageFloodContext &&
+      textQuality.quality === 'VALID' &&
+      (consistentDrainageWeak.length > 0 || hasHighText || hasMediumText)
+    ) {
+      let weakScore = 44;
+      if (consistentDrainageWeak.length > 0) {
+        const bestWeak = consistentDrainageWeak.reduce((a, b) => (b.confidence > a.confidence ? b : a));
+        const { score: baseCls } = getClassBaseSeverityScore(bestWeak.class);
+        weakScore = Math.max(44, Math.round(baseCls * (0.65 + bestWeak.confidence * 0.25)));
+        if (consistentDrainageWeak.length >= 2) {
+          weakScore = Math.min(62, weakScore + 4);
+        }
+        if (hasHighText && bestWeak.confidence >= 0.50) {
+          weakScore = Math.max(weakScore, 65);
+        }
+        const weakSummary = consistentDrainageWeak
+          .slice(0, 3)
+          .map((d) => `${d.class} ${Math.round(d.confidence * 100)}%`)
+          .join(', ');
+        reasons.push(
+          `Ditemukan ${consistentDrainageWeak.length} kandidat visual drainase/banjir (${weakSummary}) di bawah ambang 60% yang konsisten dengan laporan — risiko mencerminkan konteks drainase sementara penugasan tetap menunggu verifikasi manual.`
+        );
+      } else {
+        reasons.push(
+          `Konteks laporan mengarah ke gangguan drainase/banjir (deteksi visual maks. ${Math.round(
+            rawMaxConfidence * 100
+          )}% < 60%) — status ditahan untuk verifikasi manual tanpa memaksa risiko turun ke LOW.`
+        );
+      }
+      score = Math.max(score, weakScore);
+      gateAction = 'AUTO_HOLD';
+      blockedRouting = true;
+      advisoryRoutingOnly = true;
+    } else {
+      score = Math.min(score === 0 ? 22 : score, 38);
+      reasons.push(
+        `Tidak ditemukan deteksi kerusakan visual di atas ambang minimum ${Math.round(
+          DAMAGE_CLAIM_MIN_CONFIDENCE * 100
+        )}% (skor tertinggi: ${Math.round(rawMaxConfidence * 100)}%) — risiko dibatasi LOW hingga diverifikasi manual.`
+      );
+    }
   }
 
   // Jika kualitas teks buruk meskipun ada deteksi visual >= 0.60, tahan di LOW & blokir auto-routing
-  let gateAction: 'ALLOW' | 'AUTO_HOLD' | 'AUTO_REJECT' = 'ALLOW';
-  let blockedRouting = false;
   if (textQuality.quality !== 'VALID') {
     score = Math.min(score, 30);
     gateAction = 'AUTO_HOLD';
     blockedRouting = true;
+    advisoryRoutingOnly = false;
     reasons.push(...textQuality.reasons);
     reasons.push('Promosi risiko MEDIUM/HIGH dan routing otomatis ditahan karena kualitas deskripsi rendah.');
   }
@@ -376,6 +444,7 @@ export const assessRisk = (
     score = Math.min(score, 28);
     gateAction = 'AUTO_HOLD';
     blockedRouting = true;
+    advisoryRoutingOnly = false;
     reasons.push(
       `PERINGATAN: Gambar terindikasi kuat hasil generasi AI (probabilitas ${aiProb !== null ? Math.round(aiProb * 100) + '%' : 'tinggi'})`
     );
@@ -392,8 +461,19 @@ export const assessRisk = (
     );
   } else if (authStatus === 'NEEDS_MANUAL_REVIEW') {
     score = Math.max(20, score - 5);
-    reasons.push('Pemeriksaan keaslian gambar menyarankan peninjauan manual petugas');
-    recommendations.push('Tinjau keaslian foto bukti secara manual sebelum eskalasi prioritas.');
+    const localSignals = authenticity?.local_forensics?.triggered_signals || [];
+    if (authenticity?.local_forensics?.triggered && localSignals.length > 0) {
+      const formattedSignals = localSignals.map((s) => s.replace(/_/g, ' ')).join(', ');
+      reasons.push(
+        `Sinyal forensik lokal pendukung terdeteksi (${formattedSignals}) — diarahkan ke tinjauan manual petugas (tidak ditolak otomatis)`
+      );
+      recommendations.push(
+        'Periksa blok anomali lokal (copy-move/ELA/noise floor) pada pratinjau forensik sebelum eskalasi prioritas.'
+      );
+    } else {
+      reasons.push('Pemeriksaan keaslian gambar menyarankan peninjauan manual petugas');
+      recommendations.push('Tinjau keaslian foto bukti secara manual sebelum eskalasi prioritas.');
+    }
   } else if (authStatus === 'LIKELY_AUTHENTIC' && defectCount > 0 && maxConfidence >= 0.70) {
     score += 5;
     reasons.push('Keaslian foto terverifikasi (Likely Authentic) dengan deteksi visual konsisten');
@@ -453,6 +533,7 @@ export const assessRisk = (
     reasons,
     recommendations,
     blockedRouting,
+    advisoryRoutingOnly,
     gateAction,
     textQuality,
   };

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import multer from 'multer';
-import { createReport, getReportStatus, getAllReports, getReportById, updateReportStatus, deleteReport, getPendingAIReports, submitAIResult, createAutonomousReport, verifyReport, rejectReport, requestEvidence, getVerificationQueue, getEvidenceIntegrity } from '../controllers/reportController';
+import { createReport, getReportStatus, getAllReports, getReportById, updateReportStatus, deleteReport, deleteAllReports, getPendingAIReports, submitAIResult, createAutonomousReport, verifyReport, rejectReport, requestEvidence, getVerificationQueue, getEvidenceIntegrity } from '../controllers/reportController';
 import { getPrioritizedReports, getHandlingTickets, updateReportHandling, uploadHandlingAfterImageHandler } from '../controllers/handlingController';
 import { authenticate, authorize } from '../middlewares/authMiddleware';
 import { reportSubmissionLimiter, adminMutationLimiter } from '../middlewares/rateLimiters';
@@ -158,6 +158,7 @@ router.post(
   afterImageUploadMiddleware,
   uploadHandlingAfterImageHandler
 );
+router.delete('/all', authenticate, authorize(['ADMIN']), adminMutationLimiter, deleteAllReports);
 router.delete('/:id', authenticate, authorize(['ADMIN', 'GOV_AGENCY']), adminMutationLimiter, deleteReport);
 
 // Verification Endpoints

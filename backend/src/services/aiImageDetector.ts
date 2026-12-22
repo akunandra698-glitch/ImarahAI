@@ -61,6 +61,38 @@ export type ImageAnalysisLabel =
 
 export type IndicatorMode = 'FULL_FRAME_AI' | 'LOCAL_ANOMALY_BOXES' | 'VERIFIED_CLEAN' | 'NONE';
 
+export interface LocalForensicsBreakdown {
+  copy_move?: {
+    detected: boolean;
+    score: number;
+    matched_pairs: number;
+    dominant_shift_pct?: [number, number] | null;
+    mean_similarity?: number;
+    mean_mae?: number;
+    near_damage_roi?: boolean;
+    method?: string;
+  };
+  multi_quality_ela?: {
+    score: number;
+    peak_z: number;
+    divergence_z: number;
+    roi_ela_ratio?: number;
+    qualities?: number[];
+    triggered: boolean;
+  };
+  noise_floor?: {
+    score: number;
+    triggered: boolean;
+    anomaly_type: string;
+    roi_noise_ratio?: number | null;
+    max_grid_ratio?: number;
+  };
+  combined_score: number;
+  triggered: boolean;
+  triggered_signals: string[];
+  summary_reasons: string[];
+}
+
 export interface AiDetectionResult {
   assessment: AssessmentLabel;
   imageAnalysisLabel: ImageAnalysisLabel;
@@ -69,6 +101,7 @@ export interface AiDetectionResult {
   dominantSignal: 'AI_GENERATED' | 'TAMPERED' | 'BOTH' | 'NONE' | 'UNKNOWN';
   indicatorMode: IndicatorMode;
   anomalyRegions: AnomalyRegion[];
+  localForensics?: LocalForensicsBreakdown | null;
   confidence: number | null;
   aiGeneratedProb?: number | null;
   tamperedProb?: number | null;
@@ -329,12 +362,29 @@ function runLocalYoloAuthenticity(fullPath: string): Promise<any> {
 export const TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60;
 export const TAMPER_REVIEW_THRESHOLD = 0.78;
 export const TAMPER_CRITICAL_THRESHOLD = 0.85;
+export const LOCAL_FORENSIC_NO_EXIF_MEDIUM_THRESHOLD = 0.45;
 
 export function isMissingCameraExifSignals(signals: string[] = []): boolean {
   const hasExplicitExif = signals.includes('CAMERA_EXIF_PRESENT');
   const hasMissingFlag =
     signals.includes('MISSING_CAMERA_EXIF') || signals.includes('MISSING_CAMERA_EXIF_DATA');
   return hasMissingFlag && !hasExplicitExif;
+}
+
+export function isLocalForensicTriggered(
+  localForensics: LocalForensicsBreakdown | null | undefined,
+  signals: string[] = []
+): boolean {
+  if (!localForensics) return false;
+  if (localForensics.triggered || localForensics.copy_move?.detected) return true;
+  if (
+    isMissingCameraExifSignals(signals) &&
+    typeof localForensics.combined_score === 'number' &&
+    localForensics.combined_score >= LOCAL_FORENSIC_NO_EXIF_MEDIUM_THRESHOLD
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isTamperedWithoutExif(
@@ -357,6 +407,7 @@ export const formatImageAnalysisSummary = (params: {
   tamperedProb: number | null;
   models?: Record<string, AuthenticityModelBreakdown> | null;
   anomalyRegions?: AnomalyRegion[];
+  localForensics?: LocalForensicsBreakdown | null;
   signals?: string[];
   pythonReason?: string;
 }): {
@@ -373,6 +424,8 @@ export const formatImageAnalysisSummary = (params: {
   const origP = tpP !== null ? Math.max(0, 1 - tpP) : null;
   const regions = params.anomalyRegions || [];
   const signals = params.signals || [];
+  const localForensics = params.localForensics || null;
+  const hasLocalForensicTrigger = isLocalForensicTriggered(localForensics, signals);
 
   const modelKeys = params.models ? Object.keys(params.models) : [];
   const aiModelName =
@@ -443,12 +496,31 @@ export const formatImageAnalysisSummary = (params: {
     }
   } else if (st === 'NEEDS_MANUAL_REVIEW' || st === 'SUSPICIOUS') {
     imageAnalysisLabel = 'Needs Manual Review';
-    if ((aiP ?? 0) >= 0.5 && ((aiP ?? 0) >= (tpP ?? 0) || (tpP ?? 0) < TAMPER_REVIEW_THRESHOLD)) {
+    if ((aiP ?? 0) >= 0.5 && ((aiP ?? 0) >= (tpP ?? 0) || ((tpP ?? 0) < TAMPER_REVIEW_THRESHOLD && !hasLocalForensicTrigger))) {
       imageAnalysisSublabel = 'Indikasi Menengah Generasi AI (Zona Review 50%–74%)';
       dominantSignal = 'AI_GENERATED';
       indicatorMode = 'FULL_FRAME_AI';
       if (!reason) {
         reason = `Model ${aiModelName} mencatat skor FAKE (AI) sebesar ${((aiP ?? 0.5) * 100).toFixed(1)}% (REAL: ${((realP ?? 0.5) * 100).toFixed(1)}%) pada zona ambang tengah (50%–74%). Perlu verifikasi manual petugas terhadap keaslian seluruh citra.`;
+      }
+    } else if (hasLocalForensicTrigger && (tpP ?? 0) < TAMPER_REVIEW_THRESHOLD) {
+      const lfSignals = localForensics?.triggered_signals || [];
+      if (lfSignals.includes('COPY_MOVE_CLONE_DETECTED')) {
+        imageAnalysisSublabel = 'Indikasi Clone-Stamp / Copy-Move Lokal — Perlu Verifikasi Manual';
+      } else if (lfSignals.includes('NOISE_FLOOR_ANOMALY')) {
+        imageAnalysisSublabel = 'Anomali Noise Floor / Inpainting Lokal — Perlu Verifikasi Manual';
+      } else {
+        imageAnalysisSublabel = 'Anomali Forensik Lokal Pendukung (Multi-Quality ELA) — Perlu Verifikasi Manual';
+      }
+      dominantSignal = 'TAMPERED';
+      indicatorMode = 'LOCAL_ANOMALY_BOXES';
+      if (!reason) {
+        const lfSummary = (localForensics?.summary_reasons || []).join(' ');
+        const regText =
+          regions.length > 0
+            ? ` Area blok yang disarankan untuk diperiksa: ${regions[0].grid_ref} (${regions[0].area_pct}% area citra).`
+            : '';
+        reason = `Sinyal forensik lokal pendukung mendeteksi potensi manipulasi halus meski skor ${tpModelName} berada di ${tpP !== null ? (tpP * 100).toFixed(1) + '%' : '<78%'}: ${lfSummary}${regText} Diarahkan ke NEEDS MANUAL REVIEW untuk peninjauan petugas (tidak ditolak otomatis).`;
       }
     } else {
       imageAnalysisSublabel = 'Indikasi Editan Menengah (78%–84%)';
@@ -467,18 +539,31 @@ export const formatImageAnalysisSummary = (params: {
     st === 'LIKELY_ORIGINAL' ||
     st === 'LIKELY_CAMERA_CAPTURED'
   ) {
-    imageAnalysisLabel = 'Original Image / No Manipulation';
-    dominantSignal = 'NONE';
-    indicatorMode = 'VERIFIED_CLEAN';
-    if (tpP !== null && tpP >= 0.5 && tpP < TAMPER_REVIEW_THRESHOLD) {
-      imageAnalysisSublabel = 'Kompresi Ulang / Artefak Ringan (50%–77%)';
-      if (!reason) {
-        reason = `Model ${aiModelName} memvalidasi foto sebagai REAL sebesar ${realP !== null ? (realP * 100).toFixed(1) + '%' : '100%'} (FAKE: ${aiP !== null ? (aiP * 100).toFixed(1) + '%' : '0%'}). Skor tampered pada ${tpModelName} sebesar ${(tpP * 100).toFixed(1)}% (original: ${origP !== null ? (origP * 100).toFixed(1) + '%' : '<50%'}) berada pada zona kompresi ringan (50%–77%, di bawah ambang review 78%) yang umum dipicu kompresi ulang JPEG atau tekstur kompleks, sehingga citra diklasifikasikan asli.`;
-      }
+    if (hasLocalForensicTrigger) {
+      imageAnalysisLabel = 'Needs Manual Review';
+      imageAnalysisSublabel = 'Anomali Forensik Lokal Pendukung — Perlu Verifikasi Manual';
+      dominantSignal = 'TAMPERED';
+      indicatorMode = 'LOCAL_ANOMALY_BOXES';
+      const lfSummary = (localForensics?.summary_reasons || []).join(' ');
+      const regText =
+        regions.length > 0
+          ? ` Blok anomali utama: ${regions[0].grid_ref} (${regions[0].area_pct}% area citra).`
+          : '';
+      reason = `Sinyal forensik lokal pendukung mendeteksi anomali manipulasi lokal: ${lfSummary}${regText} Diarahkan ke NEEDS MANUAL REVIEW untuk pemeriksaan petugas.`;
     } else {
-      imageAnalysisSublabel = 'Terverifikasi Foto Kamera Asli (Tanpa Indikasi AI / Editan)';
-      if (!reason) {
-        reason = `Kedua model memvalidasi keaslian foto: ${aiModelName} memprediksi REAL sebesar ${realP !== null ? (realP * 100).toFixed(1) + '%' : '>95%'} (FAKE: ${aiP !== null ? (aiP * 100).toFixed(1) + '%' : '<5%'}) dan ${tpModelName} memprediksi original sebesar ${origP !== null ? (origP * 100).toFixed(1) + '%' : '>50%'} (tampered: ${tpP !== null ? (tpP * 100).toFixed(1) + '%' : '<50%'}). Tidak ditemukan indikasi generasi AI maupun manipulasi digital.`;
+      imageAnalysisLabel = 'Original Image / No Manipulation';
+      dominantSignal = 'NONE';
+      indicatorMode = 'VERIFIED_CLEAN';
+      if (tpP !== null && tpP >= 0.5 && tpP < TAMPER_REVIEW_THRESHOLD) {
+        imageAnalysisSublabel = 'Kompresi Ulang / Artefak Ringan (50%–77%)';
+        if (!reason) {
+          reason = `Model ${aiModelName} memvalidasi foto sebagai REAL sebesar ${realP !== null ? (realP * 100).toFixed(1) + '%' : '100%'} (FAKE: ${aiP !== null ? (aiP * 100).toFixed(1) + '%' : '0%'}). Skor tampered pada ${tpModelName} sebesar ${(tpP * 100).toFixed(1)}% (original: ${origP !== null ? (origP * 100).toFixed(1) + '%' : '<50%'}) berada pada zona kompresi ringan (50%–77%, di bawah ambang review 78%) yang umum dipicu kompresi ulang JPEG atau tekstur kompleks, sehingga citra diklasifikasikan asli.`;
+        }
+      } else {
+        imageAnalysisSublabel = 'Terverifikasi Foto Kamera Asli (Tanpa Indikasi AI / Editan)';
+        if (!reason) {
+          reason = `Kedua model memvalidasi keaslian foto: ${aiModelName} memprediksi REAL sebesar ${realP !== null ? (realP * 100).toFixed(1) + '%' : '>95%'} (FAKE: ${aiP !== null ? (aiP * 100).toFixed(1) + '%' : '<5%'}) dan ${tpModelName} memprediksi original sebesar ${origP !== null ? (origP * 100).toFixed(1) + '%' : '>50%'} (tampered: ${tpP !== null ? (tpP * 100).toFixed(1) + '%' : '<50%'}). Tidak ditemukan indikasi generasi AI maupun manipulasi digital.`;
+        }
       }
     }
   } else {
@@ -540,6 +625,7 @@ export const mapAuthenticityToAssessment = (
     tampered_prob?: number | null;
     models?: Record<string, { predicted_class: string; confidence: number; probabilities?: Record<string, number> }>;
     anomaly_regions?: AnomalyRegion[];
+    local_forensics?: LocalForensicsBreakdown | null;
     error?: string;
   } | null,
   signals: string[] = []
@@ -551,6 +637,7 @@ export const mapAuthenticityToAssessment = (
   dominantSignal: 'AI_GENERATED' | 'TAMPERED' | 'BOTH' | 'NONE' | 'UNKNOWN';
   indicatorMode: IndicatorMode;
   anomalyRegions: AnomalyRegion[];
+  localForensics: LocalForensicsBreakdown | null;
   confidence: number | null;
   aiGeneratedProb: number | null;
   tamperedProb: number | null;
@@ -572,6 +659,8 @@ export const mapAuthenticityToAssessment = (
   const missingExif = isMissingCameraExifSignals(signals);
   const hasTamperedNoExif =
     missingExif && tamperedProb !== null && tamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD;
+  const localForensics: LocalForensicsBreakdown | null = authenticity?.local_forensics || null;
+  const hasLocalForensicTrigger = isLocalForensicTriggered(localForensics, signals);
 
   if (
     rawStatus === 'LIKELY_AUTHENTIC' ||
@@ -586,7 +675,7 @@ export const mapAuthenticityToAssessment = (
     assessment = rawStatus as AssessmentLabel;
 
     // Selaraskan data lama dengan ambang TAMPER_CRITICAL_THRESHOLD (0.85), TAMPER_REVIEW_THRESHOLD (0.78),
-    // serta aturan ketat tanpa EXIF (TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60)
+    // aturan ketat tanpa EXIF (0.60), serta pertahankan trigger sinyal forensik lokal pendukung
     if (
       assessment === 'SUSPECTED_TAMPERED' &&
       (aiProb === null || aiProb < 0.75) &&
@@ -595,7 +684,7 @@ export const mapAuthenticityToAssessment = (
     ) {
       assessment = hasTamperedNoExif
         ? 'POTENTIALLY_EDITED'
-        : tamperedProb >= TAMPER_REVIEW_THRESHOLD || (aiProb !== null && aiProb >= 0.5)
+        : tamperedProb >= TAMPER_REVIEW_THRESHOLD || (aiProb !== null && aiProb >= 0.5) || hasLocalForensicTrigger
           ? 'NEEDS_MANUAL_REVIEW'
           : 'LIKELY_AUTHENTIC';
     } else if (
@@ -608,6 +697,7 @@ export const mapAuthenticityToAssessment = (
     } else if (
       (assessment === 'NEEDS_MANUAL_REVIEW' || assessment === 'POTENTIALLY_EDITED' || assessment === 'SUSPICIOUS') &&
       !hasTamperedNoExif &&
+      !hasLocalForensicTrigger &&
       (aiProb === null || aiProb < 0.5) &&
       tamperedProb !== null &&
       tamperedProb < TAMPER_REVIEW_THRESHOLD
@@ -626,7 +716,7 @@ export const mapAuthenticityToAssessment = (
       assessment === 'SUSPICIOUS' ||
       assessment === 'NEEDS_MANUAL_REVIEW'
     ) {
-      confidence = Math.max(aiProb ?? 0, tamperedProb ?? 0);
+      confidence = Math.max(aiProb ?? 0, tamperedProb ?? 0, hasLocalForensicTrigger ? localForensics?.combined_score ?? 0.6 : 0);
     } else {
       // LIKELY_AUTHENTIC: confidence reflects authenticity certainty
       // Jika tamperedProb di zona kompresi ringan (0.50-0.77), gunakan rata-rata tertimbang dengan realProb (1 - aiProb)
@@ -666,6 +756,17 @@ export const mapAuthenticityToAssessment = (
       assessment = 'POTENTIALLY_EDITED';
       confidence = tamperedProb;
     }
+  } else if (hasLocalForensicTrigger) {
+    if (
+      assessment === 'LIKELY_AUTHENTIC' ||
+      assessment === 'LIKELY_ORIGINAL' ||
+      assessment === 'LIKELY_CAMERA_CAPTURED' ||
+      assessment === 'INCONCLUSIVE' ||
+      assessment === 'UNAVAILABLE'
+    ) {
+      assessment = 'NEEDS_MANUAL_REVIEW';
+      confidence = Math.max(tamperedProb ?? 0, localForensics?.combined_score ?? 0.6);
+    }
   } else if (signals.includes('IMAGE_EDITING_SOFTWARE_DETECTED')) {
     if (assessment === 'LIKELY_AUTHENTIC') {
       assessment = 'NEEDS_MANUAL_REVIEW';
@@ -686,6 +787,7 @@ export const mapAuthenticityToAssessment = (
     tamperedProb,
     models: authenticity?.models || null,
     anomalyRegions,
+    localForensics,
     signals,
     pythonReason: assessment === rawStatus ? authenticity?.reason : undefined,
   });
@@ -698,6 +800,7 @@ export const mapAuthenticityToAssessment = (
     dominantSignal: summary.dominantSignal,
     indicatorMode: summary.indicatorMode,
     anomalyRegions,
+    localForensics,
     confidence,
     aiGeneratedProb: aiProb,
     tamperedProb,
@@ -755,6 +858,7 @@ export const runAiImageDetection = async (filePath: string, fileHash: string): P
     result.dominantSignal = mapped.dominantSignal;
     result.indicatorMode = mapped.indicatorMode;
     result.anomalyRegions = mapped.anomalyRegions;
+    result.localForensics = mapped.localForensics;
     result.confidence = mapped.confidence;
     result.aiGeneratedProb = mapped.aiGeneratedProb;
     result.tamperedProb = mapped.tamperedProb;
