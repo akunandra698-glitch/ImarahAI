@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import sys
 import json
 import os
 import io
 import math
 import contextlib
+from typing import Any
 
 os.environ.setdefault("YOLO_VERBOSE", "False")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -13,7 +16,8 @@ import numpy as np
 from PIL import Image, ImageChops
 from ultralytics import YOLO
 
-_HF_AI_PIPELINE_CACHE = {}
+_RESAMPLE_BILINEAR: Any = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+_HF_AI_PIPELINE_CACHE: dict[tuple[str, int], Any] = {}
 
 
 def log_err(msg: str) -> None:
@@ -250,7 +254,7 @@ def get_authenticity_model_paths():
     }
 
 
-def run_hf_ai_detector(image_path: str):
+def run_hf_ai_detector(image_path: str) -> dict[str, Any] | None:
     """
     Menjalankan detektor gambar AI pretrained Hugging Face (default: umm-maybe/AI-image-detector).
     Menggunakan GPU (device=0) bila CUDA tersedia, dan melakukan cache pipeline di memori.
@@ -345,8 +349,8 @@ def compute_ela_anomaly_regions(
     image_path: str,
     grid_size: int = 8,
     max_regions: int = 2,
-    damage_detections: list = None,
-) -> list:
+    damage_detections: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """
     Menghitung Error Level Analysis (ELA) terkalibrasi (JPEG residual + chromatic ELA +
     peredaman latar langit/vegetasi + kalibrasi kontras patch-vs-ring pada ROI kerusakan)
@@ -408,7 +412,7 @@ def compute_ela_anomaly_regions(
 
         z_grid = (block_scores - mean_val) / std_val
         col_letters = "ABCDEFGH"
-        regions = []
+        regions: list[dict[str, Any]] = []
 
         # 1. Kalibrasi kontras ELA patch-vs-ring pada objek kerusakan terdeteksi (bila tersedia)
         best_roi = None
@@ -418,10 +422,10 @@ def compute_ela_anomaly_regions(
                 bbox = det.get("bounding_box") if isinstance(det, dict) else None
                 if not isinstance(bbox, dict):
                     continue
-                bx1 = max(0, min(w - 1, int(round(float(bbox.get("x1", 0))))))
-                by1 = max(0, min(h - 1, int(round(float(bbox.get("y1", 0))))))
-                bx2 = max(0, min(w, int(round(float(bbox.get("x2", 0))))))
-                by2 = max(0, min(h, int(round(float(bbox.get("y2", 0))))))
+                bx1 = max(0, min(w - 1, round(float(bbox.get("x1", 0)))))
+                by1 = max(0, min(h - 1, round(float(bbox.get("y1", 0)))))
+                bx2 = max(0, min(w, round(float(bbox.get("x2", 0)))))
+                by2 = max(0, min(h, round(float(bbox.get("y2", 0)))))
                 bw = bx2 - bx1
                 bh = by2 - by1
                 if bw < 16 or bh < 16:
@@ -540,17 +544,21 @@ def compute_ela_anomaly_regions(
             # Lewati bila tumpang tindih kuat dengan region #1 yang sudah terkalibrasi
             overlaps_existing = False
             for reg in regions:
-                ix1 = max(x_pct, reg["x_pct"])
-                iy1 = max(y_pct, reg["y_pct"])
-                ix2 = min(x_pct + w_pct, reg["x_pct"] + reg["w_pct"])
-                iy2 = min(y_pct + h_pct, reg["y_pct"] + reg["h_pct"])
+                reg_x = float(reg["x_pct"])
+                reg_y = float(reg["y_pct"])
+                reg_w = float(reg["w_pct"])
+                reg_h = float(reg["h_pct"])
+                ix1 = max(x_pct, reg_x)
+                iy1 = max(y_pct, reg_y)
+                ix2 = min(x_pct + w_pct, reg_x + reg_w)
+                iy2 = min(y_pct + h_pct, reg_y + reg_h)
                 inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
                 cur_area = max(1e-5, w_pct * h_pct)
                 cx = x_pct + w_pct / 2.0
                 cy = y_pct + h_pct / 2.0
                 center_inside = (
-                    reg["x_pct"] <= cx <= reg["x_pct"] + reg["w_pct"]
-                    and reg["y_pct"] <= cy <= reg["y_pct"] + reg["h_pct"]
+                    reg_x <= cx <= reg_x + reg_w
+                    and reg_y <= cy <= reg_y + reg_h
                 )
                 if center_inside or (inter / cur_area) >= 0.30:
                     overlaps_existing = True
@@ -631,13 +639,13 @@ def _make_grid_region(
 
 
 def _analyze_multi_quality_ela(
-    rgb_img,
+    rgb_img: Any,
     orig_arr: np.ndarray,
     bg_mask: np.ndarray,
-    damage_detections: list = None,
-    orig_size: tuple = None,
+    damage_detections: list[dict[str, Any]] | None = None,
+    orig_size: tuple[int, int] | None = None,
     grid_size: int = 8,
-) -> dict:
+) -> dict[str, Any]:
     """
     Multi-quality ELA residual check (Q=95, Q=85, Q=75).
     Mendeteksi patch dengan histori kompresi JPEG berbeda melalui puncak z-score gabungan,
@@ -781,15 +789,15 @@ def _analyze_multi_quality_ela(
         "divergence_z": round(max_div_z, 2),
         "roi_ela_ratio": round(float(roi_ela_ratio), 3),
         "qualities": list(qualities),
-        "triggered": bool(triggered),
+        "triggered": triggered,
         "top_region": top_region,
     }
 
 
 def _sift_copy_move_scan(
-    rgb_orig,
-    damage_detections: list = None,
-) -> dict | None:
+    rgb_orig: Any,
+    damage_detections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """
     Deteksi Copy-Move / Clone-Stamp berbasis OpenCV SIFT (invarian rotasi & skala + cek flip horizontal)
     pada area ROI deteksi + margin 30% serta citra penuh, dengan mask jarak minimum agar tidak self-match.
@@ -804,7 +812,7 @@ def _sift_copy_move_scan(
     scale = min(1.0, max_side / float(max(w0, h0)))
     w = max(64, int(round(w0 * scale)))
     h = max(64, int(round(h0 * scale)))
-    work = rgb_orig.resize((w, h), Image.BILINEAR) if scale < 1.0 else rgb_orig
+    work = rgb_orig.resize((w, h), _RESAMPLE_BILINEAR) if scale < 1.0 else rgb_orig
     gray = cv2.cvtColor(np.asarray(work, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
 
     # Susun kandidat area pemindaian: prioritaskan ROI deteksi + margin 30%, lalu citra penuh
@@ -814,26 +822,29 @@ def _sift_copy_move_scan(
             bbox = det.get("bounding_box") if isinstance(det, dict) else None
             if not isinstance(bbox, dict):
                 continue
-            bx1 = int(round(float(bbox.get("x1", 0)) * scale))
-            by1 = int(round(float(bbox.get("y1", 0)) * scale))
-            bx2 = int(round(float(bbox.get("x2", 0)) * scale))
-            by2 = int(round(float(bbox.get("y2", 0)) * scale))
+            bx1 = round(float(bbox.get("x1", 0)) * scale)
+            by1 = round(float(bbox.get("y1", 0)) * scale)
+            bx2 = round(float(bbox.get("x2", 0)) * scale)
+            by2 = round(float(bbox.get("y2", 0)) * scale)
             bw, bh = bx2 - bx1, by2 - by1
             if bw < 24 or bh < 24:
                 continue
-            rx1 = max(0, int(round(bx1 - 0.30 * bw)))
-            ry1 = max(0, int(round(by1 - 0.30 * bh)))
-            rx2 = min(w, int(round(bx2 + 0.30 * bw)))
-            ry2 = min(h, int(round(by2 + 0.30 * bh)))
+            rx1 = max(0, round(bx1 - 0.30 * bw))
+            ry1 = max(0, round(by1 - 0.30 * bh))
+            rx2 = min(w, round(bx2 + 0.30 * bw))
+            ry2 = min(h, round(by2 + 0.30 * bh))
             if rx2 - rx1 >= 48 and ry2 - ry1 >= 48:
                 scan_windows.append(("ROI", gray[ry1:ry2, rx1:rx2], rx1, ry1, True))
     scan_windows.append(("FULL", gray, 0, 0, False))
 
-    sift = cv2.SIFT_create(nfeatures=1800)
+    sift_create = getattr(cv2, "SIFT_create", None)
+    if sift_create is None:
+        return None
+    sift = sift_create(nfeatures=1800)
     bf = cv2.BFMatcher(cv2.NORM_L2)
     min_dist = max(24.0, min(w, h) * 0.04)
 
-    best_result = None
+    best_result: dict[str, Any] | None = None
 
     for tag, crop, ox, oy, is_roi in scan_windows:
         ch, cw = crop.shape[:2]
@@ -914,7 +925,7 @@ def _sift_copy_move_scan(
                         d_cy = float(np.mean([p[3] for p in uniq_inliers]))
                         if math.hypot(d_cx - s_cx, d_cy - s_cy) >= min_dist:
                             best_uniq = uniq_inliers
-                            best_bin = (int(round(d_cx - s_cx)), int(round(d_cy - s_cy)))
+                            best_bin = (round(d_cx - s_cx), round(d_cy - s_cy))
                             best_mode = "rotated_or_scaled"
 
         # 1c. Cek clone-stamp dengan flip horizontal pada crop
@@ -957,7 +968,7 @@ def _sift_copy_move_scan(
                             s_cy = float(np.mean([p[1] for p in uniq_f]))
                             d_cx = float(np.mean([p[2] for p in uniq_f]))
                             d_cy = float(np.mean([p[3] for p in uniq_f]))
-                            best_bin = (int(round(d_cx - s_cx)), int(round(d_cy - s_cy)))
+                            best_bin = (round(d_cx - s_cx), round(d_cy - s_cy))
                             best_mode = "horizontal_flip"
 
         min_required = 6 if best_mode in ("translation", "rotated_or_scaled") else 7
@@ -1022,20 +1033,20 @@ def _sift_copy_move_scan(
                 ),
             ]
 
-            candidate = {
+            candidate: dict[str, Any] = {
                 "detected": True,
                 "score": round(float(score), 4),
-                "matched_pairs": int(count),
+                "matched_pairs": count,
                 "dominant_shift_pct": [
                     round((best_bin[0] / float(w)) * 100.0, 1),
                     round((best_bin[1] / float(h)) * 100.0, 1),
                 ],
                 "mean_similarity": round(mean_sim, 4),
-                "near_damage_roi": bool(is_roi),
+                "near_damage_roi": is_roi,
                 "method": f"sift_{best_mode}",
                 "regions": regions,
             }
-            if best_result is None or candidate["score"] > best_result["score"]:
+            if best_result is None or float(candidate["score"]) > float(best_result["score"]):
                 best_result = candidate
                 # Bila ROI sudah menemukan indikasi clone-stamp sangat kuat, langsung gunakan
                 if is_roi and count >= 12:
@@ -1045,15 +1056,15 @@ def _sift_copy_move_scan(
 
 
 def _multiscale_block_copy_move_scan(
-    rgb_orig,
-    damage_detections: list = None,
-) -> dict:
+    rgb_orig: Any,
+    damage_detections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """
     Block-matching multi-skala (16x16 dan 32x32) dengan prioritas ROI deteksi + margin 30%,
     mask jarak minimum agar tidak self-match tetangga, serta toleransi flip horizontal & rotasi 180°.
     """
     w0, h0 = rgb_orig.size
-    best_result = {
+    best_result: dict[str, Any] = {
         "detected": False,
         "score": 0.0,
         "matched_pairs": 0,
@@ -1071,17 +1082,17 @@ def _multiscale_block_copy_move_scan(
             bbox = det.get("bounding_box") if isinstance(det, dict) else None
             if not isinstance(bbox, dict):
                 continue
-            bx1 = max(0, int(round(float(bbox.get("x1", 0)))))
-            by1 = max(0, int(round(float(bbox.get("y1", 0)))))
-            bx2 = min(w0, int(round(float(bbox.get("x2", 0)))))
-            by2 = min(h0, int(round(float(bbox.get("y2", 0)))))
+            bx1 = max(0, round(float(bbox.get("x1", 0))))
+            by1 = max(0, round(float(bbox.get("y1", 0))))
+            bx2 = min(w0, round(float(bbox.get("x2", 0))))
+            by2 = min(h0, round(float(bbox.get("y2", 0))))
             bw, bh = bx2 - bx1, by2 - by1
             if bw < 32 or bh < 32:
                 continue
-            rx1 = max(0, int(round(bx1 - 0.30 * bw)))
-            ry1 = max(0, int(round(by1 - 0.30 * bh)))
-            rx2 = min(w0, int(round(bx2 + 0.30 * bw)))
-            ry2 = min(h0, int(round(by2 + 0.30 * bh)))
+            rx1 = max(0, round(bx1 - 0.30 * bw))
+            ry1 = max(0, round(by1 - 0.30 * bh))
+            rx2 = min(w0, round(bx2 + 0.30 * bw))
+            ry2 = min(h0, round(by2 + 0.30 * bh))
             if rx2 - rx1 >= 64 and ry2 - ry1 >= 64:
                 windows.append((rgb_orig.crop((rx1, ry1, rx2, ry2)), rx1, ry1, rx2 - rx1, ry2 - ry1, True))
     windows.append((rgb_orig, 0, 0, w0, h0, False))
@@ -1089,9 +1100,9 @@ def _multiscale_block_copy_move_scan(
     for crop_img, ox0, oy0, cw0, ch0, is_roi in windows:
         max_side = 320 if is_roi else 288
         scale = min(1.0, max_side / float(max(cw0, ch0)))
-        w = max(64, int(round(cw0 * scale)))
-        h = max(64, int(round(ch0 * scale)))
-        work_img = crop_img.resize((w, h), Image.BILINEAR) if scale < 1.0 else crop_img
+        w = max(64, round(cw0 * scale))
+        h = max(64, round(ch0 * scale))
+        work_img = crop_img.resize((w, h), _RESAMPLE_BILINEAR) if scale < 1.0 else crop_img
         arr = np.asarray(work_img, dtype=np.float32)
         gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
 
@@ -1272,11 +1283,11 @@ def _multiscale_block_copy_move_scan(
                 best_result = {
                     "detected": True,
                     "score": round(float(score), 4),
-                    "matched_pairs": int(best_unique_count),
+                    "matched_pairs": best_unique_count,
                     "dominant_shift_pct": [shift_x_pct, shift_y_pct],
                     "mean_similarity": round(mean_ncc, 4),
                     "mean_mae": round(mean_mae, 2),
-                    "near_damage_roi": bool(is_roi),
+                    "near_damage_roi": is_roi,
                     "method": f"block_{patch_size}x{patch_size}",
                     "regions": regions,
                 }
@@ -1285,10 +1296,10 @@ def _multiscale_block_copy_move_scan(
 
 
 def _analyze_copy_move_blocks(
-    rgb_img,
-    damage_detections: list = None,
-    orig_size: tuple = None,
-) -> dict:
+    rgb_img: Any,
+    damage_detections: list[dict[str, Any]] | None = None,
+    orig_size: tuple[int, int] | None = None,
+) -> dict[str, Any]:
     """
     Gabungan deteksi Copy-Move / Clone-Stamp:
       1) SIFT keypoint self-match (ROI+30% & full frame, invarian rotasi/skala + cek flip horizontal)
@@ -1316,10 +1327,10 @@ def _estimate_noise_sigma(hp_patch: np.ndarray, grad_patch: np.ndarray) -> float
 def _analyze_noise_floor(
     orig_arr: np.ndarray,
     bg_mask: np.ndarray,
-    damage_detections: list = None,
-    orig_size: tuple = None,
+    damage_detections: list[dict[str, Any]] | None = None,
+    orig_size: tuple[int, int] | None = None,
     grid_size: int = 8,
-) -> dict:
+) -> dict[str, Any]:
     """
     Membandingkan noise floor (MAD high-pass 3x3) di dalam vs di luar ROI kerusakan
     serta diskontinuitas noise antar blok tetangga untuk mendeteksi inpainting halus atau splice.
@@ -1462,7 +1473,7 @@ def _analyze_noise_floor(
 
     return {
         "score": round(float(best_score), 4),
-        "triggered": bool(best_score >= 0.58),
+        "triggered": best_score >= 0.58,
         "anomaly_type": anomaly_type,
         "roi_noise_ratio": roi_noise_ratio,
         "max_grid_ratio": round(float(max_grid_jump), 2),
@@ -1470,7 +1481,10 @@ def _analyze_noise_floor(
     }
 
 
-def compute_local_manipulation_signals(image_path: str, damage_detections: list = None) -> dict:
+def compute_local_manipulation_signals(
+    image_path: str,
+    damage_detections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """
     Menghitung 3 sinyal forensik lokal pendukung untuk mendeteksi editan halus
     (clone-stamp/copy-move, inpainting halus, splice):
@@ -1504,8 +1518,8 @@ def compute_local_manipulation_signals(image_path: str, damage_detections: list 
             scale = min(1.0, 512.0 / float(max(orig_size)))
             if scale < 1.0:
                 work_rgb = rgb_orig.resize(
-                    (max(48, int(round(orig_size[0] * scale))), max(48, int(round(orig_size[1] * scale)))),
-                    Image.BILINEAR,
+                    (max(48, round(orig_size[0] * scale)), max(48, round(orig_size[1] * scale))),
+                    _RESAMPLE_BILINEAR,
                 )
             else:
                 work_rgb = rgb_orig
@@ -1606,20 +1620,20 @@ def get_model_distribution_note(ai_model_name: str, tp_model_name: str) -> str:
 
 def build_authenticity_summary(
     status: str,
-    ai_prob,
-    tampered_prob,
-    models_output: dict,
-    anomaly_regions: list,
+    ai_prob: float | None,
+    tampered_prob: float | None,
+    models_output: dict[str, Any],
+    anomaly_regions: list[dict[str, Any]],
     tamper_review_threshold: float = 0.78,
     tamper_critical_threshold: float = 0.85,
-    local_forensics: dict = None,
-) -> dict:
+    local_forensics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     ai_p = float(ai_prob) if ai_prob is not None else 0.0
     tp_p = float(tampered_prob) if tampered_prob is not None else 0.0
     real_p = max(0.0, 1.0 - ai_p)
     orig_p = max(0.0, 1.0 - tp_p)
-    crit_pct = int(round(tamper_critical_threshold * 100))
-    rev_min_pct = int(round(tamper_review_threshold * 100))
+    crit_pct = round(tamper_critical_threshold * 100)
+    rev_min_pct = round(tamper_review_threshold * 100)
     rev_max_pct = crit_pct - 1
     light_max_pct = rev_min_pct - 1
 
@@ -1762,7 +1776,10 @@ def build_authenticity_summary(
     }
 
 
-def run_authenticity_check(image_path: str, damage_detections: list = None):
+def run_authenticity_check(
+    image_path: str,
+    damage_detections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     if os.environ.get("ENABLE_AUTHENTICITY_CHECK", "true").strip().lower() in ("0", "false", "no"):
         log_err("Authenticity check is disabled via ENABLE_AUTHENTICITY_CHECK")
         return {"status": "DISABLED", "models": {}}
@@ -1772,22 +1789,22 @@ def run_authenticity_check(image_path: str, damage_detections: list = None):
         return {"status": "ERROR", "error": "Image file not found", "models": {}}
 
     paths = get_authenticity_model_paths()
-    models_output = {}
-    model_errors = {}
-    ai_prob = None
-    tampered_prob = None
+    models_output: dict[str, Any] = {}
+    model_errors: dict[str, str] = {}
+    ai_prob: float | None = None
+    tampered_prob: float | None = None
 
     # 1. Cek gambar generasi AI: Prioritaskan Hugging Face AI-image-detector, fallback ke YOLO v2-ai-vs-real-gpu
     hf_result = run_hf_ai_detector(image_path)
     if hf_result is not None:
-        ai_prob = hf_result["ai_prob"]
+        ai_prob = float(hf_result["ai_prob"])
         models_output["hf-ai-image-detector"] = hf_result["model_entry"]
     elif os.path.exists(paths["ai_vs_real"]):
         ai_model_name = os.path.basename(os.path.dirname(os.path.dirname(paths["ai_vs_real"])))
         try:
             m_ai = YOLO(paths["ai_vs_real"])
-            res_ai = m_ai(image_path, verbose=False)[0]
-            probs = res_ai.probs
+            res_ai = next(iter(m_ai(image_path, verbose=False)), None)
+            probs = getattr(res_ai, "probs", None) if res_ai is not None else None
             if probs is not None:
                 class_probs = {
                     m_ai.names[i]: round(float(probs.data[i]), 4)
@@ -1814,8 +1831,8 @@ def run_authenticity_check(image_path: str, damage_detections: list = None):
         tp_model_name = os.path.basename(os.path.dirname(os.path.dirname(paths["photo_tampered"])))
         try:
             m_tp = YOLO(paths["photo_tampered"])
-            res_tp = m_tp(image_path, verbose=False)[0]
-            probs = res_tp.probs
+            res_tp = next(iter(m_tp(image_path, verbose=False)), None)
+            probs = getattr(res_tp, "probs", None) if res_tp is not None else None
             if probs is not None:
                 class_probs = {
                     m_tp.names[i]: round(float(probs.data[i]), 4)
@@ -1931,7 +1948,7 @@ def run_authenticity_check(image_path: str, damage_detections: list = None):
             "multi_quality_ela": local_forensics.get("multi_quality_ela"),
             "noise_floor": local_forensics.get("noise_floor"),
             "combined_score": local_forensics.get("combined_score", 0.0),
-            "triggered": bool(lf_boost_review),
+            "triggered": lf_boost_review,
             "triggered_signals": local_forensics.get("triggered_signals", []),
             "summary_reasons": local_forensics.get("summary_reasons", []),
         },
@@ -2191,7 +2208,7 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
             coco_model = YOLO(coco_path)
             coco_results = coco_model(image_path, conf=0.40, verbose=False)
             for res in coco_results:
-                boxes = res.boxes
+                boxes = getattr(res, "boxes", None)
                 if boxes is None:
                     continue
                 for i in range(len(boxes)):
@@ -2199,7 +2216,7 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
                     coords = box.xyxy[0].tolist()
                     conf = float(box.conf[0])
                     cls_id = int(box.cls[0])
-                    cls_name = str(coco_model.names[cls_id]).strip().lower()
+                    cls_name = coco_model.names[cls_id].strip().lower()
                     bw = max(0.0, coords[2] - coords[0])
                     bh = max(0.0, coords[3] - coords[1])
                     area_ratio = min(1.0, (bw * bh) / img_area)
@@ -2346,7 +2363,7 @@ def run_inference(image_path, category=""):
                 models_evaluated.append(model_tag)
 
                 for result in results:
-                    boxes = result.boxes
+                    boxes = getattr(result, "boxes", None)
                     if boxes is None:
                         continue
                     for i in range(len(boxes)):
