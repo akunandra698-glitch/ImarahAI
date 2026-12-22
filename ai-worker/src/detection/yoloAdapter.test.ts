@@ -421,6 +421,126 @@ async function runTests() {
     assert(advisoryAgency && advisoryAgency.includes('Sumber Daya Air (SDA)'), `Expected SDA advisory agency, got ${advisoryAgency}`);
   });
 
+  // 2g. SIDEWALK single-"bird" false-positive OOC guard (MJ-2026-197838 regression)
+  await runTest('Unit: SIDEWALK single-bird COCO false-positive does NOT AUTO_REJECT and routes to AUTO_HOLD with advisory Bina Marga routing', async () => {
+    const pyCandidates = [
+      path.resolve(__dirname, '../../.venv-yolo-gpu/Scripts/python.exe'),
+      path.resolve(__dirname, '../../.venv-yolo/Scripts/python.exe'),
+      path.resolve(__dirname, '../../.venv/Scripts/python.exe'),
+    ];
+    const pythonPath = pyCandidates.find((p) => fs.existsSync(p));
+    assert(pythonPath, 'Python venv executable must exist');
+
+    const aiModelsDir = path.resolve(__dirname, '../../../AI/models').replace(/\\/g, '/');
+    const pyCode = [
+      'import json, sys',
+      `sys.path.insert(0, "${aiModelsDir}")`,
+      'from yolo_inference import evaluate_negative_context_signals',
+      'sidewalk_bird = evaluate_negative_context_signals(',
+      '  max_person_ratio=0.0, total_person_ratio=0.0, non_infra_ratio=0.3295, non_infra_labels=["bird"],',
+      '  negative_objects=[{"class": "bird", "confidence": 0.5348, "area_ratio": 0.3295, "source_model": "yolo11n.pt"}],',
+      '  nature={"sky_ratio": 0.04, "vegetation_ratio": 0.12, "neutral_surface_ratio": 0.69},',
+      '  max_damage_conf=0.6803, confirmed_count=1, claim_min_conf=0.60,',
+      '  category="SIDEWALK", street_context_objects=[{"class": "car", "confidence": 0.89, "source_model": "yolo11n.pt"}]',
+      ')',
+      'print(json.dumps(sidewalk_bird))',
+    ].join('\n');
+
+    const rawOut = execFileSync(pythonPath!, ['-c', pyCode], { encoding: 'utf8' });
+    const lines = rawOut.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{'));
+    const pyRes = JSON.parse(lines[lines.length - 1]);
+
+    assert.strictEqual(pyRes.is_out_of_context, false, 'Single bird on SIDEWALK must not trigger OUT_OF_CONTEXT');
+    assert.strictEqual(pyRes.status, 'PHYSICAL_OBSTRUCTION_REVIEW');
+    assert.strictEqual(pyRes.requires_physical_obstruction_review, true);
+    assert(Array.isArray(pyRes.suppressed_ooc_labels) && pyRes.suppressed_ooc_labels.includes('bird'));
+
+    const riskRes = assessRisk(
+      'trotoar kehalang gulungan kabel dan pohon di jalur tactile paving',
+      'SIDEWALK',
+      [{ model: 'v2-trotoar-sidewalk-gpu', model_version: '11n', class: 'sidewalk', confidence: 0.6803, bounding_box: { x1: 150, y1: 297, x2: 663, y2: 394 }, inference_status: 'SUCCESS' }],
+      { status: 'POTENTIALLY_EDITED', ai_generated_prob: 0.0477, tampered_prob: 0.7888 },
+      'BLOCKED_SIDEWALK',
+      pyRes
+    );
+
+    assert.strictEqual(riskRes.gateAction, 'AUTO_HOLD');
+    assert.notStrictEqual(riskRes.gateAction, 'AUTO_REJECT');
+    assert.strictEqual(riskRes.blockedRouting, true);
+    assert.strictEqual(riskRes.advisoryRoutingOnly, true);
+    assert(riskRes.reasons.some((r) => r.toLowerCase().includes('hambatan fisik')));
+
+    const advisoryAgency = runSmartRouting(
+      'trotoar kehalang gulungan kabel',
+      riskRes.risk,
+      -6.3112,
+      106.774,
+      'SIDEWALK',
+      Boolean(riskRes.blockedRouting),
+      Boolean(riskRes.advisoryRoutingOnly)
+    );
+    assert(
+      advisoryAgency && advisoryAgency.includes('Dinas Bina Marga - Bidang Kelengkapan Jalan & Trotoar'),
+      `Expected Bina Marga advisory agency, got ${advisoryAgency}`
+    );
+  });
+
+  // 2h. Dual-confirmation suppression (tampered_prob < 0.45) & dynamic forensic reason in assessRisk
+  await runTest('Unit: Low tampered_prob (<0.45) repeating-pattern suppresses aggressive Clone-Stamp, and ELA-only reason cites only Multi-Quality ELA', async () => {
+    // (a) Uncorroborated single signal on repeating pattern (MJ-2026-816950 profile, tp=0.2714)
+    const suppressedRes = assessRisk(
+      'lampu jalan pju mati di jalan raya',
+      'STREET_LIGHTING',
+      [{ model: 'v2-pju-broken-lamp-gpu', model_version: '11n', class: 'off', confidence: 0.96, bounding_box: { x1: 0, y1: 5, x2: 2256, y2: 4000 }, inference_status: 'SUCCESS' }],
+      {
+        status: 'LIKELY_AUTHENTIC',
+        ai_generated_prob: 0.0507,
+        tampered_prob: 0.2714,
+        local_forensics: {
+          combined_score: 0.28,
+          triggered: false,
+          suppressed_uncorroborated: true,
+          triggered_signals: [],
+          summary_reasons: [],
+          copy_move: { detected: true, matched_pairs: 51, score: 0.65 },
+          multi_quality_ela: { triggered: false, score: 0.25, peak_z: 2.10, divergence_z: 0.50 },
+          noise_floor: { triggered: false, score: 0.0, anomaly_type: 'NORMAL' },
+        },
+        anomaly_regions: [],
+      }
+    );
+    assert.strictEqual(suppressedRes.gateAction, 'ALLOW', 'Suppressed repeating-pattern single signal with tp < 0.45 must not force AUTO_HOLD');
+    assert(
+      !suppressedRes.reasons.some((r) => /clone-stamp|copy-move/i.test(r)),
+      `Should not aggressively cite Clone-Stamp when suppressed: ${JSON.stringify(suppressedRes.reasons)}`
+    );
+
+    // (b) Dynamic reason when ONLY Multi-Quality ELA is triggered (e.g. tp >= 0.45)
+    const elaOnlyRes = assessRisk(
+      'halte rusak berat di tepi jalan',
+      'PUBLIC_FACILITY',
+      [{ model: 'v1-halte-gpu', model_version: '11n', class: 'damaged_shelter', confidence: 0.72, bounding_box: { x1: 40, y1: 40, x2: 320, y2: 280 }, inference_status: 'SUCCESS' }],
+      {
+        status: 'NEEDS_MANUAL_REVIEW',
+        ai_generated_prob: 0.12,
+        tampered_prob: 0.52,
+        local_forensics: {
+          combined_score: 0.62,
+          triggered: true,
+          triggered_signals: ['MULTI_QUALITY_ELA_ANOMALY'],
+          summary_reasons: ['Anomali Multi-Quality ELA (divergence_z=3.29)'],
+          copy_move: { detected: false, matched_pairs: 0, score: 0 },
+          multi_quality_ela: { triggered: true, score: 0.72, divergence_z: 3.29, peak_z: 3.10 },
+          noise_floor: { triggered: false, score: 0.0, anomaly_type: 'NORMAL' },
+        },
+      }
+    );
+    const joined = elaOnlyRes.reasons.join(' | ');
+    assert(joined.includes('Multi-Quality ELA'), `Expected Multi-Quality ELA in reasons: ${joined}`);
+    assert(!/copy-move|clone-stamp/i.test(joined), `Must NOT mention copy-move when only ELA triggered: ${joined}`);
+    assert(!/noise floor/i.test(joined), `Must NOT mention noise floor when only ELA triggered: ${joined}`);
+  });
+
   // 3. Invalid image input should throw error
   await runTest('Integration: Non-existent image rejects with ERROR/FAILED', async () => {
     try {

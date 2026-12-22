@@ -720,6 +720,10 @@ def _analyze_multi_quality_ela(
             bw, bh = bx2 - bx1, by2 - by1
             if bw < 16 or bh < 16:
                 continue
+            area_ratio = (bw * bh) / float(max(1, w * h))
+            # Abaikan bbox yang menutupi hampir seluruh citra (>65%) agar ring tepi sempit tidak memicu rasio palsu
+            if area_ratio < 0.015 or area_ratio > 0.65:
+                continue
             rx1, ry1 = max(0, int(bx1 - 0.25 * bw)), max(0, int(by1 - 0.25 * bh))
             rx2, ry2 = min(w, int(bx2 + 0.25 * bw)), min(h, int(by2 + 0.25 * bh))
             inner = avg_pix_ela[by1:by2, bx1:bx2]
@@ -731,9 +735,13 @@ def _analyze_multi_quality_ela(
                 if ratio > roi_ela_ratio:
                     roi_ela_ratio = ratio
 
-    # Kalibrasi: kombinasi peak >=2.35σ + divergensi lintas kualitas >=1.00σ, ATAU peak >=3.20σ + kontras ROI >=1.15,
-    # ATAU divergensi sangat tinggi (>=2.15σ) menghasilkan skor menengah-tinggi terukur (tanpa false positive tepi JPEG tajam)
-    if (peak_z >= 2.35 and max_div_z >= 1.00) or (peak_z >= 3.20 and roi_ela_ratio >= 1.15) or max_div_z >= 2.15:
+    # Kalibrasi: kombinasi peak >=2.35σ + divergensi lintas kualitas >=1.00σ, ATAU peak >=3.20σ + kontras ROI >=1.15 + divergensi >=0.90σ,
+    # ATAU divergensi sangat tinggi (>=2.15σ) menghasilkan skor menengah-tinggi terukur (tanpa false positive tepi/langit kontras tinggi)
+    if (
+        (peak_z >= 2.35 and max_div_z >= 1.00)
+        or (peak_z >= 3.20 and roi_ela_ratio >= 1.15 and max_div_z >= 0.90)
+        or max_div_z >= 2.15
+    ):
         score = min(
             0.95,
             max(
@@ -973,6 +981,13 @@ def _sift_copy_move_scan(
 
         min_required = 6 if best_mode in ("translation", "rotated_or_scaled") else 7
         if len(best_uniq) >= min_required and best_bin is not None:
+            mean_sim = float(np.mean([p[4] for p in best_uniq]))
+            count = len(best_uniq)
+            # Saring false-positive pola berulang (tactile paving / ubin / kabel) dengan kemiripan SIFT rendah
+            if best_mode == "rotated_or_scaled" and mean_sim < 0.62:
+                continue
+            if best_mode == "translation" and count < 10 and mean_sim < 0.60:
+                continue
             src_xs = [p[0] for p in best_uniq]
             src_ys = [p[1] for p in best_uniq]
             dst_xs = [p[2] for p in best_uniq]
@@ -988,8 +1003,6 @@ def _sift_copy_move_scan(
 
             sx, sy, sw, sh = _pts_box_pct(src_xs, src_ys)
             dx_p, dy_p, dw, dh = _pts_box_pct(dst_xs, dst_ys)
-            mean_sim = float(np.mean([p[4] for p in best_uniq]))
-            count = len(best_uniq)
             score = min(
                 0.98,
                 0.62
@@ -1874,15 +1887,50 @@ def run_authenticity_check(
         tamper_critical_threshold = 0.85
 
     # 3. Jalankan sinyal forensik lokal pendukung (multi-quality ELA, copy-move block-match, noise floor ROI)
-    local_forensics = compute_local_manipulation_signals(
+    local_forensics: dict[str, Any] = compute_local_manipulation_signals(
         image_path,
         damage_detections=damage_detections,
     )
+    cm_info = local_forensics.get("copy_move") or {}
+    ela_info = local_forensics.get("multi_quality_ela") or {}
+    nf_info = local_forensics.get("noise_floor") or {}
+    cm_detected = bool(cm_info.get("detected"))
+    cm_score = float(cm_info.get("score", 0.0))
+    ela_triggered = bool(ela_info.get("triggered"))
+    ela_div_z = float(ela_info.get("divergence_z", 0.0))
+    nf_triggered = bool(nf_info.get("triggered"))
+
+    # Syarat konfirmasi ganda saat probabilitas manipulasi level citra (v4-casia-infra-ft-gpu) masih rendah (< 0.45):
+    # jangan agresif memicu badge Clone-Stamp/ELA hanya dari 1 sinyal pola berulang (kabel PJU, tactile paving, ubin, langit)
+    is_low_classifier_tamper = tampered_prob is not None and tampered_prob < 0.45
+    has_real_ela_divergence = ela_triggered and ela_div_z >= 1.0
+    has_dual_local_confirmation = (
+        (cm_detected and cm_score >= 0.70 and (has_real_ela_divergence or nf_triggered))
+        or (has_real_ela_divergence and nf_triggered)
+    )
+
     lf_triggered = bool(local_forensics.get("triggered"))
     lf_score = float(local_forensics.get("combined_score", 0.0))
-    # Faktor penguat: bila sinyal lokal cukup kuat (atau corroborated dengan tampered_prob >= 0.45), eskalasi ke NEEDS_MANUAL_REVIEW
+    suppressed_uncorroborated = False
+
+    if is_low_classifier_tamper and lf_triggered and not has_dual_local_confirmation:
+        suppressed_uncorroborated = True
+        lf_triggered = False
+        local_forensics = {
+            **local_forensics,
+            "triggered": False,
+            "triggered_signals": [],
+            "summary_reasons": [],
+            "anomaly_regions": [],
+            "suppressed_uncorroborated": True,
+        }
+
+    # Faktor penguat: bila sinyal lokal terkonfirmasi ganda (atau corroborated dengan tampered_prob >= 0.45), eskalasi ke NEEDS_MANUAL_REVIEW
     lf_boost_review = lf_triggered or (
-        lf_score >= 0.48 and tampered_prob is not None and tampered_prob >= 0.45
+        not is_low_classifier_tamper
+        and lf_score >= 0.48
+        and tampered_prob is not None
+        and tampered_prob >= 0.45
     )
 
     ai_high = ai_prob is not None and ai_prob >= 0.75
@@ -1905,7 +1953,10 @@ def run_authenticity_check(
         status = "LIKELY_AUTHENTIC"
 
     # Gabungkan blok anomali dari forensik lokal pendukung + ELA terkalibrasi bila relevan
-    anomaly_regions = list(local_forensics.get("anomaly_regions") or [])
+    raw_lf_regions = local_forensics.get("anomaly_regions")
+    anomaly_regions: list[dict[str, Any]] = (
+        list(raw_lf_regions) if isinstance(raw_lf_regions, list) else []
+    )
     should_run_ela = (
         status in ("SUSPECTED_TAMPERED", "SUSPECTED_AI_AND_TAMPERED")
         or (tampered_prob is not None and tampered_prob >= 0.60)
@@ -1949,6 +2000,7 @@ def run_authenticity_check(
             "noise_floor": local_forensics.get("noise_floor"),
             "combined_score": local_forensics.get("combined_score", 0.0),
             "triggered": lf_boost_review,
+            "suppressed_uncorroborated": suppressed_uncorroborated,
             "triggered_signals": local_forensics.get("triggered_signals", []),
             "summary_reasons": local_forensics.get("summary_reasons", []),
         },
@@ -1988,6 +2040,20 @@ _NON_INFRA_COCO_CLASSES = {
     "banana", "apple", "orange", "broccoli", "carrot", "bowl", "cup", "wine glass",
     "fork", "knife", "spoon", "toothbrush", "hair drier", "tie", "refrigerator",
     "microwave", "oven", "toaster", "sink", "vase",
+}
+
+_STREET_CONTEXT_COCO_CLASSES = {
+    "car", "motorcycle", "bus", "truck", "bicycle",
+    "traffic light", "stop sign", "fire hydrant", "bench", "parking meter",
+}
+
+_SIDEWALK_CATEGORIES = {
+    "SIDEWALK",
+    "TROTOAR",
+    "TROTOAR & PEJALAN KAKI",
+    "TROTOAR_PEJALAN_KAKI",
+    "PEDESTRIAN",
+    "PEJALAN KAKI",
 }
 
 
@@ -2039,13 +2105,15 @@ def evaluate_negative_context_signals(
     max_person_ratio: float,
     total_person_ratio: float,
     non_infra_ratio: float,
-    non_infra_labels: list,
-    negative_objects: list,
-    nature: dict,
+    non_infra_labels: list[str],
+    negative_objects: list[dict[str, Any]],
+    nature: dict[str, Any],
     max_damage_conf: float,
     confirmed_count: int,
     claim_min_conf: float,
-) -> dict:
+    category: str = "",
+    street_context_objects: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """
     Mengevaluasi sinyal konteks negatif/non-infrastruktur dari deteksi COCO & metrik alam.
     """
@@ -2053,6 +2121,10 @@ def evaluate_negative_context_signals(
     vegetation_ratio = float(nature.get("vegetation_ratio", 0.0))
     neutral_surface_ratio = float(nature.get("neutral_surface_ratio", 0.0))
     sky_veg_ratio = round(sky_ratio + vegetation_ratio, 4)
+    norm_cat = (category or "").strip().upper()
+    is_sidewalk_cat = norm_cat in _SIDEWALK_CATEGORIES
+    street_objs = street_context_objects or []
+    street_context_count = len(street_objs)
 
     # 1. Dominasi orang / potret / selfie tanpa deteksi kerusakan sangat kuat (< 0.72)
     if (max_person_ratio >= 0.14 or total_person_ratio >= 0.20) and max_damage_conf < 0.72:
@@ -2093,7 +2165,51 @@ def evaluate_negative_context_signals(
         }
 
     # 3. Dominasi objek non-infrastruktur (indoor, hewan, makanan, layar/elektronik)
+    # Guard khusus SIDEWALK: label tunggal "bird" dari COCO (sering salah mengenali gulungan kabel/dahan/objek
+    # bertekstur di trotoar) tanpa konfirmasi kuat non-infrastruktur lain tidak boleh memicu OUT_OF_CONTEXT otomatis.
     if (non_infra_ratio >= 0.12 or len(non_infra_labels) >= 2) and max_damage_conf < 0.72:
+        unique_non_infra = [lbl.strip().lower() for lbl in non_infra_labels if lbl and lbl.strip()]
+        is_single_bird_only = len(unique_non_infra) == 1 and unique_non_infra[0] == "bird"
+        bird_max_conf = max(
+            (
+                float(obj.get("confidence", 0.0))
+                for obj in negative_objects
+                if str(obj.get("class", "")).strip().lower() == "bird"
+            ),
+            default=0.0,
+        )
+        has_sidewalk_or_street_evidence = (
+            max_damage_conf >= 0.45
+            or confirmed_count > 0
+            or street_context_count >= 1
+            or neutral_surface_ratio >= 0.40
+        )
+        if is_sidewalk_cat and is_single_bird_only and (bird_max_conf < 0.80 or has_sidewalk_or_street_evidence):
+            log_err(
+                f"SIDEWALK OOC guard: menekan false-positive tunggal 'bird' (conf={bird_max_conf:.4f}, "
+                f"area={non_infra_ratio:.4f}, street_objs={street_context_count}, "
+                f"max_damage_conf={max_damage_conf:.4f}, neutral_surface={neutral_surface_ratio:.4f}) "
+                "-> diarahkan ke verifikasi manual hambatan fisik trotoar."
+            )
+            return {
+                "status": "PHYSICAL_OBSTRUCTION_REVIEW",
+                "is_out_of_context": False,
+                "requires_physical_obstruction_review": True,
+                "suppressed_ooc_labels": ["bird"],
+                "reason": (
+                    f"Filter konteks COCO mendeteksi label tunggal 'bird' ({round(bird_max_conf * 100)}%) "
+                    "pada laporan kategori SIDEWALK tanpa konfirmasi kuat objek luar konteks lainnya "
+                    "(sering dipicu gulungan kabel, dahan/pohon, atau hambatan fisik di trotoar); "
+                    "ditahan untuk verifikasi manual hambatan fisik oleh petugas."
+                ),
+                "negative_objects": negative_objects,
+                "street_context_objects": street_objs[:6],
+                "max_damage_confidence": round(max_damage_conf, 4),
+                "confirmed_damage_count": confirmed_count,
+                "claim_min_confidence": claim_min_conf,
+                "neutral_surface_ratio": round(neutral_surface_ratio, 4),
+            }
+
         labels_str = ", ".join(non_infra_labels[:4])
         return {
             "status": "OUT_OF_CONTEXT",
@@ -2189,11 +2305,12 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
             "claim_min_confidence": claim_min_conf,
         }
 
-    negative_objects = []
+    negative_objects: list[dict[str, Any]] = []
+    street_context_objects: list[dict[str, Any]] = []
     max_person_ratio = 0.0
     total_person_ratio = 0.0
     non_infra_ratio = 0.0
-    non_infra_labels = []
+    non_infra_labels: list[str] = []
 
     try:
         with Image.open(image_path) as img:
@@ -2204,6 +2321,7 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
 
     coco_path = get_coco_context_model_path()
     if coco_path:
+        coco_source_tag = os.path.basename(coco_path)
         try:
             coco_model = YOLO(coco_path)
             coco_results = coco_model(image_path, conf=0.40, verbose=False)
@@ -2229,6 +2347,7 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
                                 "class": "person",
                                 "confidence": round(conf, 4),
                                 "area_ratio": round(area_ratio, 4),
+                                "source_model": coco_source_tag,
                             })
                     elif cls_name in _NON_INFRA_COCO_CLASSES and conf >= 0.45:
                         non_infra_ratio = min(1.0, non_infra_ratio + area_ratio)
@@ -2238,6 +2357,17 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
                             "class": cls_name,
                             "confidence": round(conf, 4),
                             "area_ratio": round(area_ratio, 4),
+                            "source_model": coco_source_tag,
+                        })
+                        log_err(
+                            f"COCO negative-context ({coco_source_tag}) detected '{cls_name}' "
+                            f"conf={conf:.4f} area_ratio={area_ratio:.4f} [category={category or 'DEFAULT'}]"
+                        )
+                    elif cls_name in _STREET_CONTEXT_COCO_CLASSES and conf >= 0.40:
+                        street_context_objects.append({
+                            "class": cls_name,
+                            "confidence": round(conf, 4),
+                            "source_model": coco_source_tag,
                         })
         except Exception as e:
             log_err(f"COCO negative context filter warning: {e}")
@@ -2253,6 +2383,8 @@ def run_negative_context_check(image_path: str, raw_detections: list, category: 
         max_damage_conf=max_damage_conf,
         confirmed_count=confirmed_count,
         claim_min_conf=claim_min_conf,
+        category=category,
+        street_context_objects=street_context_objects,
     )
 
 
@@ -2361,6 +2493,7 @@ def run_inference(image_path, category=""):
                 model = YOLO(model_file)
                 results = model(image_path, conf=conf_threshold, verbose=False)
                 models_evaluated.append(model_tag)
+                model_hit_labels: list[str] = []
 
                 for result in results:
                     boxes = getattr(result, "boxes", None)
@@ -2372,6 +2505,7 @@ def run_inference(image_path, category=""):
                         conf = float(box.conf[0])
                         cls_id = int(box.cls[0])
                         cls_name = model.names[cls_id]
+                        model_hit_labels.append(f"{cls_name}:{conf:.2f}")
 
                         raw_detections.append({
                             "class": cls_name,
@@ -2384,6 +2518,11 @@ def run_inference(image_path, category=""):
                                 "y2": round(coords[3])
                             }
                         })
+                if (category or "").strip().upper() in _SIDEWALK_CATEGORIES:
+                    log_err(
+                        f"SIDEWALK model '{model_tag}' detections (conf>={conf_threshold:.2f}): "
+                        f"{model_hit_labels if model_hit_labels else '[]'}"
+                    )
             except Exception as model_err:
                 log_err(f"Detection model error ({model_file}): {model_err}")
                 model_errors.append(str(model_err))

@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { runAiImageDetection, AiDetectionResult, isLocalForensicTriggered } from './aiImageDetector';
+import {
+  runAiImageDetection,
+  AiDetectionResult,
+  getActiveLocalForensicSignals,
+  isLocalForensicTriggered,
+} from './aiImageDetector';
 import {
   DAMAGE_CLAIM_MIN_CONFIDENCE,
   evaluateVerificationGate,
@@ -324,6 +329,7 @@ export const runVerificationPipeline = async (reportId: string) => {
   let missingCameraExif = false;
   let hasLocalForensicAnomaly = false;
   let localForensicSummary: string | null = null;
+  const activeLocalForensicSignals = new Set<string>();
   let maxTamperedProb: number | null = null;
   let maxAiGeneratedProb: number | null = null;
   let exifGpsDistanceKm: number | null = null;
@@ -410,8 +416,11 @@ export const runVerificationPipeline = async (reportId: string) => {
 
     aiAssessments.push(aiImageResult.assessment as string);
 
-    if (isLocalForensicTriggered(aiImageResult.localForensics, aiImageResult.signals)) {
+    if (isLocalForensicTriggered(aiImageResult.localForensics, aiImageResult.signals, aiImageResult.tamperedProb)) {
       hasLocalForensicAnomaly = true;
+      for (const sig of getActiveLocalForensicSignals(aiImageResult.localForensics, aiImageResult.tamperedProb)) {
+        activeLocalForensicSignals.add(sig);
+      }
       if (!localForensicSummary && aiImageResult.localForensics?.summary_reasons?.length) {
         localForensicSummary = aiImageResult.localForensics.summary_reasons.join(' ');
       }
@@ -562,6 +571,7 @@ export const runVerificationPipeline = async (reportId: string) => {
     missingCameraExif: missingCameraExif || !hasCameraExif,
     tamperedProb: maxTamperedProb,
     hasLocalForensicAnomaly,
+    localForensicSignals: Array.from(activeLocalForensicSignals),
     localForensicSummary,
     maxVisionConfidence,
     confirmedDamageCount: allVisionDetections.length,

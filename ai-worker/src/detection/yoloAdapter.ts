@@ -61,6 +61,7 @@ export interface YoloLocalForensics {
   };
   combined_score: number;
   triggered: boolean;
+  suppressed_uncorroborated?: boolean;
   triggered_signals: string[];
   summary_reasons: string[];
 }
@@ -81,15 +82,25 @@ export interface YoloAuthenticity {
 }
 
 export interface YoloVisualContext {
-  status: 'INFRASTRUCTURE_CONFIRMED' | 'WEAK_CANDIDATE_DETECTED' | 'OUT_OF_CONTEXT' | 'LOW_RELEVANCE' | string;
+  status:
+    | 'INFRASTRUCTURE_CONFIRMED'
+    | 'WEAK_CANDIDATE_DETECTED'
+    | 'PHYSICAL_OBSTRUCTION_REVIEW'
+    | 'OUT_OF_CONTEXT'
+    | 'LOW_RELEVANCE'
+    | string;
   is_out_of_context: boolean;
+  requires_physical_obstruction_review?: boolean;
+  suppressed_ooc_labels?: string[];
   reason?: string;
-  negative_objects?: Array<{ class: string; confidence: number; area_ratio: number }>;
+  negative_objects?: Array<{ class: string; confidence: number; area_ratio: number; source_model?: string }>;
+  street_context_objects?: Array<{ class: string; confidence: number; source_model?: string }>;
   max_damage_confidence?: number;
   confirmed_damage_count?: number;
   weak_candidate_count?: number;
   claim_min_confidence?: number;
   sky_vegetation_ratio?: number;
+  neutral_surface_ratio?: number;
   models_evaluated?: string[];
 }
 
@@ -376,6 +387,21 @@ export const runYoloInferenceDetailed = async (
             : Array.isArray(visualContext?.models_evaluated)
               ? visualContext!.models_evaluated!
               : [];
+
+          if (visualContext?.negative_objects && visualContext.negative_objects.length > 0) {
+            const negSummary = visualContext.negative_objects
+              .map(
+                (o) =>
+                  `${o.class}@${Math.round(Number(o.confidence || 0) * 100)}%` +
+                  `(area=${Math.round(Number(o.area_ratio || 0) * 100)}%, src=${o.source_model || 'coco-context'})`
+              )
+              .join(', ');
+            console.log(
+              `   [VisualContextTrace] category=${effectiveCategory} models=[${modelsEvaluated.join(', ')}] ` +
+                `negative_objects=[${negSummary}] status=${visualContext.status}` +
+                `${visualContext.suppressed_ooc_labels?.length ? ` suppressed_ooc=[${visualContext.suppressed_ooc_labels.join(', ')}]` : ''}`
+            );
+          }
 
           if (result.inference_status === 'OUT_OF_CONTEXT' || visualContext?.is_out_of_context) {
             return resolve({

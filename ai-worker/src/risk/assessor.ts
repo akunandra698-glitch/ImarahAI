@@ -144,6 +144,57 @@ function getClassBaseSeverityScore(clsName: string): { score: number; isDefect: 
   return { score: 32, isDefect: true };
 }
 
+const SIDEWALK_CATEGORIES = new Set([
+  'SIDEWALK',
+  'TROTOAR',
+  'TROTOAR & PEJALAN KAKI',
+  'TROTOAR_PEJALAN_KAKI',
+  'PEDESTRIAN',
+  'PEJALAN KAKI',
+]);
+
+export function isSingleBirdSidewalkFalsePositiveOoc(
+  category: string,
+  visualContext: YoloVisualContext | null | undefined,
+  textQuality: TextQualityResult
+): boolean {
+  const normCat = (category || '').trim().toUpperCase();
+  if (!SIDEWALK_CATEGORIES.has(normCat)) return false;
+  if (textQuality.quality !== 'VALID') return false;
+  if (!visualContext) return false;
+
+  if (
+    visualContext.requires_physical_obstruction_review ||
+    (Array.isArray(visualContext.suppressed_ooc_labels) &&
+      visualContext.suppressed_ooc_labels.some((l) => l.toLowerCase() === 'bird'))
+  ) {
+    return true;
+  }
+
+  const isClaimedOoc =
+    visualContext.is_out_of_context === true ||
+    (visualContext.status || '').toUpperCase() === 'OUT_OF_CONTEXT';
+  if (!isClaimedOoc) return false;
+
+  const negObjs = Array.isArray(visualContext.negative_objects) ? visualContext.negative_objects : [];
+  if (negObjs.length > 0) {
+    const classes = Array.from(new Set(negObjs.map((o) => String(o.class || '').trim().toLowerCase()).filter(Boolean)));
+    if (classes.length === 1 && classes[0] === 'bird') {
+      const birdMaxConf = Math.max(...negObjs.map((o) => Number(o.confidence) || 0));
+      const maxDmg = Number(visualContext.max_damage_confidence || 0);
+      const hasStreetObjs = Array.isArray(visualContext.street_context_objects) && visualContext.street_context_objects.length > 0;
+      if (birdMaxConf < 0.80 || maxDmg >= 0.45 || hasStreetObjs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Fallback untuk payload legacy bila negative_objects tidak tersedia namun alasan hanya menyebut "(bird)"
+  const reason = (visualContext.reason || '').toLowerCase();
+  return /\(bird\)/.test(reason) && !/person|potret|selfie|cat|dog|pemandangan/.test(reason);
+}
+
 /**
  * Multi-factor Risk & Priority Assessment Engine.
  * Menggabungkan:
@@ -166,9 +217,15 @@ export const assessRisk = (
   const recommendations: string[] = [];
 
   const textQuality = evaluateTextQuality(description, category, subcategory);
+  const isSidewalkBirdObstructionHold = isSingleBirdSidewalkFalsePositiveOoc(
+    category,
+    visualContext,
+    textQuality
+  );
   const isVisualOutOfContext =
-    visualContext?.is_out_of_context === true ||
-    (visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT';
+    !isSidewalkBirdObstructionHold &&
+    (visualContext?.is_out_of_context === true ||
+      (visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT');
 
   // Gate keras: foto di luar konteks infrastruktur (selfie/potret/indoor/alam) tidak boleh dipromosikan ke MEDIUM/HIGH maupun dirutekan
   if (isVisualOutOfContext) {
@@ -186,7 +243,40 @@ export const assessRisk = (
       reasons,
       recommendations: [],
       blockedRouting: true,
+      advisoryRoutingOnly: false,
       gateAction: 'AUTO_REJECT',
+      textQuality,
+    };
+  }
+
+  // Guard khusus SIDEWALK: prediksi tunggal 'bird' dari filter konteks COCO tidak memicu AUTO_REJECT;
+  // arahkan ke NEEDS_REVIEW / AUTO_HOLD dengan catatan verifikasi hambatan fisik dan saran instansi (advisoryRoutingOnly).
+  if (isSidewalkBirdObstructionHold) {
+    const hasObstructionText =
+      /\b(halang|kehalang|terhalang|kabel|pohon|dahan|ranting|tactile|trotoar|parkir|pkl|blocked_sidewalk)\b/i.test(
+        lower
+      );
+    const holdScore = hasObstructionText ? 44 : 34;
+    const holdRisk: RiskLevel = holdScore >= 42 ? 'MEDIUM' : 'LOW';
+    const holdPriority: PriorityLevel = holdScore >= 42 ? 'P3' : 'P4';
+    reasons.push(
+      'Prediksi tunggal "bird" dari filter konteks COCO pada kategori SIDEWALK tidak memiliki konfirmasi kuat di luar konteks infrastruktur (kerap dipicu gulungan kabel, dahan pohon, atau hambatan fisik di atas trotoar).'
+    );
+    reasons.push(
+      'Laporan ditahan di NEEDS REVIEW (AUTO HOLD) untuk verifikasi manual hambatan fisik pada jalur pejalan kaki/tactile paving; saran instansi disiapkan berstatus Menunggu Verifikasi.'
+    );
+    recommendations.push(
+      'Verifikasi secara visual apakah terdapat hambatan fisik (gulungan kabel, dahan/pohon, atau material penghalang) pada trotoar & tactile paving sebelum pengerahan tim.'
+    );
+    return {
+      risk: holdRisk,
+      priority: holdPriority,
+      score: holdScore,
+      reasons,
+      recommendations,
+      blockedRouting: true,
+      advisoryRoutingOnly: true,
+      gateAction: 'AUTO_HOLD',
       textQuality,
     };
   }
@@ -463,12 +553,21 @@ export const assessRisk = (
     score = Math.max(20, score - 5);
     const localSignals = authenticity?.local_forensics?.triggered_signals || [];
     if (authenticity?.local_forensics?.triggered && localSignals.length > 0) {
-      const formattedSignals = localSignals.map((s) => s.replace(/_/g, ' ')).join(', ');
+      const signalNames = localSignals.map((s) =>
+        s === 'COPY_MOVE_CLONE_DETECTED'
+          ? 'Copy-Move / Clone-Stamp'
+          : s === 'MULTI_QUALITY_ELA_ANOMALY'
+            ? 'Multi-Quality ELA'
+            : s === 'NOISE_FLOOR_ANOMALY'
+              ? 'Noise Floor'
+              : s.replace(/_/g, ' ')
+      );
+      const formattedSignals = signalNames.join(' & ');
       reasons.push(
         `Sinyal forensik lokal pendukung terdeteksi (${formattedSignals}) — diarahkan ke tinjauan manual petugas (tidak ditolak otomatis)`
       );
       recommendations.push(
-        'Periksa blok anomali lokal (copy-move/ELA/noise floor) pada pratinjau forensik sebelum eskalasi prioritas.'
+        `Periksa blok anomali lokal (${formattedSignals}) pada pratinjau forensik sebelum eskalasi prioritas.`
       );
     } else {
       reasons.push('Pemeriksaan keaslian gambar menyarankan peninjauan manual petugas');

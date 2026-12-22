@@ -41,8 +41,11 @@ export type GateAction = 'ALLOW' | 'AUTO_HOLD' | 'AUTO_REJECT';
 export interface VisualContextInput {
   status?: string;
   is_out_of_context?: boolean;
+  requires_physical_obstruction_review?: boolean;
+  suppressed_ooc_labels?: string[];
   reason?: string;
-  negative_objects?: Array<{ class: string; confidence: number; area_ratio: number }>;
+  negative_objects?: Array<{ class: string; confidence: number; area_ratio: number; source_model?: string }>;
+  street_context_objects?: Array<{ class: string; confidence: number; source_model?: string }>;
   max_damage_confidence?: number;
   confirmed_damage_count?: number;
   weak_candidate_count?: number;
@@ -57,12 +60,131 @@ export interface VerificationGateDecision {
   blockAutoRouting: boolean;
   advisoryRoutingOnly: boolean;
   advisoryRoutingAgency: string | null;
+  advisoryRecommendations: string[];
+  activeLocalForensicSignals: string[];
   blockMediumHighRisk: boolean;
   preserveDrainageRisk: boolean;
+  suppressedFalsePositiveOoc: boolean;
   consistentWeakDetections: WeakDetectionInput[];
   weakEvidenceSummary: string | null;
   targetReportStatus: 'REJECTED' | 'NEEDS_REVIEW' | 'VERIFICATION_REQUIRED';
   targetVerificationStatus: 'REJECTED' | 'REVIEW_REQUIRED' | 'AI_SCREENED' | 'INSUFFICIENT_EVIDENCE';
+}
+
+export function formatActiveLocalForensicSignalNames(signals: string[] = []): string {
+  const unique = Array.from(new Set(signals.filter(Boolean)));
+  const mapped = unique.map((s) => {
+    const up = s.trim().toUpperCase();
+    if (up === 'COPY_MOVE_CLONE_DETECTED') return 'Copy-Move / Clone-Stamp';
+    if (up === 'MULTI_QUALITY_ELA_ANOMALY') return 'Multi-Quality ELA';
+    if (up === 'NOISE_FLOOR_ANOMALY') return 'Noise Floor';
+    return s.replace(/_/g, ' ');
+  });
+  return mapped.join(' & ');
+}
+
+export function buildAdvisoryHandlingRecommendations(
+  category: string | null | undefined,
+  description: string | null | undefined,
+  consistentWeakDetections: WeakDetectionInput[] = [],
+  isPhysicalObstructionHold: boolean = false
+): string[] {
+  const normCat = (category || '').trim().toUpperCase();
+  const lower = `${description || ''} ${consistentWeakDetections.map((d) => d.class).join(' ')}`.toLowerCase();
+
+  if (isPhysicalObstructionHold || normCat === 'SIDEWALK' || normCat === 'TROTOAR' || normCat === 'PEDESTRIAN') {
+    return [
+      'Verifikasi secara visual kondisi kerusakan permukaan atau hambatan fisik (gulungan kabel, dahan/pohon, ubin rusak) pada trotoar & tactile paving sebelum pengerahan tim.',
+      'Siapkan koordinasi perbaikan/penertiban trotoar bersama Dinas Bina Marga (dan Pertamanan bila terdapat pohon/dahan) setelah validasi petugas.',
+    ];
+  }
+  if (isDrainageFloodContext(normCat, null, description)) {
+    return [
+      'Verifikasi visual kondisi sumbatan saluran atau genangan air di titik laporan sebelum pengerahan tim lapangan.',
+      'Siapkan pembersihan sampah/sedimen saluran atau dukungan pompa oleh Dinas Sumber Daya Air (SDA) setelah konfirmasi petugas.',
+    ];
+  }
+  if (normCat === 'STREET_LIGHTING' || normCat === 'LIGHTING' || normCat === 'PJU') {
+    return [
+      'Verifikasi kondisi fisik tiang, armatur lampu, dan status padam PJU pada lokasi laporan sebelum penugasan teknisi.',
+      'Siapkan pemeriksaan jaringan kabel/panel PJU oleh tim penerangan jalan setelah validasi petugas.',
+    ];
+  }
+  if (normCat === 'TRAFFIC' || normCat === 'TRAFFIC_SIGN' || normCat === 'RAMBU') {
+    return [
+      'Verifikasi visual kondisi kerusakan rambu/APILL serta keaslian bukti foto di lokasi sebelum pengerahan tim.',
+      'Siapkan penjadwalan perbaikan atau penggantian perlengkapan lalu lintas oleh Dishub setelah validasi petugas.',
+    ];
+  }
+  if (normCat === 'PUBLIC_FACILITY' || normCat === 'FASUM' || normCat === 'FACILITY') {
+    return [
+      'Verifikasi visual kerusakan komponen fasilitas publik (halte, taman, atau sarana umum terkait) di titik koordinat laporan.',
+      'Siapkan tindak lanjut pemeliharaan bersama pengelola fasilitas umum terkait setelah validasi petugas.',
+    ];
+  }
+  if (normCat === 'ROAD' || normCat === 'INFRASTRUCTURE' || normCat === 'JALAN' || lower.includes('jalan')) {
+    return [
+      'Verifikasi dimensi dan tingkat keparahan kerusakan perkerasan jalan (lubang/retak) pada bukti visual sebelum eskalasi.',
+      'Siapkan penjadwalan penambalan aspal oleh Satgas Bina Marga setelah validasi petugas.',
+    ];
+  }
+  return [
+    'Lakukan tinjauan visual bukti laporan dan validasi kondisi lapangan bersama petugas verifikator sebelum pengerahan tim.',
+  ];
+}
+
+const SIDEWALK_CATEGORIES = new Set([
+  'SIDEWALK',
+  'TROTOAR',
+  'TROTOAR & PEJALAN KAKI',
+  'TROTOAR_PEJALAN_KAKI',
+  'PEDESTRIAN',
+  'PEJALAN KAKI',
+]);
+
+export function isSingleBirdSidewalkFalsePositiveOoc(
+  category: string | null | undefined,
+  visualContext: VisualContextInput | null | undefined,
+  textQuality: TextQualityResult
+): boolean {
+  const normCat = (category || '').trim().toUpperCase();
+  if (!SIDEWALK_CATEGORIES.has(normCat)) return false;
+  if (textQuality.quality !== 'VALID') return false;
+  if (!visualContext) return false;
+
+  if (
+    visualContext.requires_physical_obstruction_review ||
+    (Array.isArray(visualContext.suppressed_ooc_labels) &&
+      visualContext.suppressed_ooc_labels.some((l) => l.toLowerCase() === 'bird'))
+  ) {
+    return true;
+  }
+
+  const isClaimedOoc =
+    visualContext.is_out_of_context === true ||
+    (visualContext.status || '').toUpperCase() === 'OUT_OF_CONTEXT';
+  if (!isClaimedOoc) return false;
+
+  const negObjs = Array.isArray(visualContext.negative_objects) ? visualContext.negative_objects : [];
+  if (negObjs.length > 0) {
+    const classes = Array.from(
+      new Set(negObjs.map((o) => String(o.class || '').trim().toLowerCase()).filter(Boolean))
+    );
+    if (classes.length === 1 && classes[0] === 'bird') {
+      const birdMaxConf = Math.max(...negObjs.map((o) => Number(o.confidence) || 0));
+      const maxDmg = Number(visualContext.max_damage_confidence || 0);
+      const hasStreetObjs =
+        Array.isArray(visualContext.street_context_objects) &&
+        visualContext.street_context_objects.length > 0;
+      if (birdMaxConf < 0.80 || maxDmg >= 0.45 || hasStreetObjs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const reason = (visualContext.reason || '').toLowerCase();
+  return /\(bird\)/.test(reason) && !/person|potret|selfie|cat|dog|pemandangan/.test(reason);
 }
 
 const DRAINAGE_CONTEXT_RE =
@@ -177,7 +299,10 @@ export function resolveAdvisoryRoutingAgency(
   if (normCat === 'TRAFFIC' || normCat === 'TRAFFIC_SIGN' || normCat === 'RAMBU') {
     return 'Dinas Perhubungan (Dishub) - Sarana Prasarana Lalu Lintas';
   }
-  if (normCat === 'SIDEWALK' || normCat === 'TROTOAR') {
+  if (normCat === 'SIDEWALK' || normCat === 'TROTOAR' || normCat === 'PEDESTRIAN') {
+    if (lower.includes('pohon') || lower.includes('dahan') || lower.includes('ranting')) {
+      return 'Dinas Bina Marga - Bidang Kelengkapan Jalan & Trotoar (Koordinasi Pertamanan)';
+    }
     return 'Dinas Bina Marga - Bidang Kelengkapan Jalan & Trotoar';
   }
   if (normCat === 'PUBLIC_FACILITY' || normCat === 'FASUM' || normCat === 'FACILITY') {
@@ -411,6 +536,7 @@ export function evaluateVerificationGate(params: {
   missingCameraExif: boolean;
   tamperedProb?: number | null;
   hasLocalForensicAnomaly?: boolean;
+  localForensicSignals?: string[];
   localForensicSummary?: string | null;
   maxVisionConfidence: number | null;
   confirmedDamageCount: number;
@@ -431,6 +557,7 @@ export function evaluateVerificationGate(params: {
     missingCameraExif,
     tamperedProb = null,
     hasLocalForensicAnomaly = false,
+    localForensicSignals = [],
     localForensicSummary = null,
     maxVisionConfidence,
     confirmedDamageCount,
@@ -444,11 +571,23 @@ export function evaluateVerificationGate(params: {
   const textQuality = evaluateTextQuality(description, category, subcategory);
   const gateReasons: string[] = [...textQuality.reasons];
 
+  const isSidewalkBirdObstructionHold = isSingleBirdSidewalkFalsePositiveOoc(
+    category,
+    visualContext,
+    textQuality
+  );
+
   const isVisualOutOfContext =
-    visualContext?.is_out_of_context === true ||
-    (visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT';
+    !isSidewalkBirdObstructionHold &&
+    (visualContext?.is_out_of_context === true ||
+      (visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT');
   if (isVisualOutOfContext && visualContext?.reason) {
     gateReasons.push(visualContext.reason);
+  }
+  if (isSidewalkBirdObstructionHold) {
+    gateReasons.push(
+      'Prediksi tunggal "bird" dari filter konteks COCO pada kategori SIDEWALK tidak memiliki konfirmasi kuat luar konteks (sering dipicu gulungan kabel, dahan/pohon, atau hambatan fisik di atas trotoar & tactile paving) — ditahan di NEEDS REVIEW untuk verifikasi hambatan fisik.'
+    );
   }
 
   const isSuspectedAi =
@@ -468,16 +607,22 @@ export function evaluateVerificationGate(params: {
     overallAiAssessment === 'POTENTIALLY_EDITED' ||
     overallAiAssessment === 'SUSPICIOUS';
 
+  const activeForensicSignalList = hasLocalForensicAnomaly
+    ? Array.from(new Set(localForensicSignals.filter(Boolean)))
+    : [];
+  const activeForensicSignalLabel = formatActiveLocalForensicSignalNames(activeForensicSignalList);
+
   if (isTamperedNoExif) {
     const tpPct = `${(tamperedProb! * 100).toFixed(1)}%`;
     gateReasons.push(
       `Foto tanpa metadata kamera EXIF terverifikasi dengan indikasi editan/manipulasi sebesar ${tpPct} (>= 60%) — tidak dapat dianggap asli/konsisten secara otomatis; wajib verifikasi manual.`
     );
   } else if (hasLocalForensicAnomaly) {
+    const sigClause = activeForensicSignalLabel ? ` (${activeForensicSignalLabel})` : '';
     gateReasons.push(
       localForensicSummary
-        ? `Sinyal forensik lokal pendukung mendeteksi anomali manipulasi: ${localForensicSummary} Diarahkan ke tinjauan manual (tidak ditolak otomatis).`
-        : 'Sinyal forensik lokal pendukung (copy-move / multi-quality ELA / noise floor) mendeteksi anomali manipulasi lokal — diarahkan ke tinjauan manual petugas (tidak ditolak otomatis).'
+        ? `Sinyal forensik lokal pendukung${sigClause} mendeteksi anomali manipulasi: ${localForensicSummary} Diarahkan ke tinjauan manual (tidak ditolak otomatis).`
+        : `Sinyal forensik lokal pendukung${sigClause} mendeteksi anomali manipulasi lokal — diarahkan ke tinjauan manual petugas (tidak ditolak otomatis).`
     );
   } else if (
     overallAiAssessment === 'POTENTIALLY_EDITED' ||
@@ -558,6 +703,9 @@ export function evaluateVerificationGate(params: {
     }
   } else if (textQuality.quality === 'LOW_QUALITY') {
     contentConsistency = 'LOW_QUALITY';
+  } else if (isSidewalkBirdObstructionHold) {
+    // Guard khusus SIDEWALK: cegah penolakan otomatis OOC tunggal 'bird', arahkan ke tinjauan manual hambatan fisik
+    contentConsistency = 'NEEDS_MANUAL_REVIEW';
   } else if (isPotentialOrSuspiciousEdit) {
     // Foto tanpa EXIF dengan skor tampered >= 60% atau status POTENTIALLY_EDITED/SUSPICIOUS tidak boleh lolos CONSISTENT otomatis
     contentConsistency = 'NEEDS_MANUAL_REVIEW';
@@ -590,9 +738,9 @@ export function evaluateVerificationGate(params: {
 
   if (
     isVisualOutOfContext ||
-    (textQuality.quality === 'SEMANTIC_MISMATCH' && isLowDetectionConf) ||
-    (textQuality.quality === 'LOW_QUALITY' && isLowDetectionConf) ||
-    (isUnverifiedSource && isLowDetectionConf && isBadContent)
+    (!isSidewalkBirdObstructionHold && textQuality.quality === 'SEMANTIC_MISMATCH' && isLowDetectionConf) ||
+    (!isSidewalkBirdObstructionHold && textQuality.quality === 'LOW_QUALITY' && isLowDetectionConf) ||
+    (!isSidewalkBirdObstructionHold && isUnverifiedSource && isLowDetectionConf && isBadContent)
   ) {
     gateAction = 'AUTO_REJECT';
     if (isUnverifiedSource) {
@@ -605,6 +753,7 @@ export function evaluateVerificationGate(params: {
       );
     }
   } else if (
+    isSidewalkBirdObstructionHold ||
     (isUnverifiedSource && (isLowDetectionConf || isBadContent || isTamperedNoExif)) ||
     isBadContent ||
     isSuspectedAi ||
@@ -612,13 +761,18 @@ export function evaluateVerificationGate(params: {
     textQuality.quality !== 'VALID'
   ) {
     gateAction = 'AUTO_HOLD';
-    if (isTamperedNoExif) {
+    if (isSidewalkBirdObstructionHold) {
       gateReasons.push(
-        'Laporan ditahan di status NEEDS REVIEW karena foto tanpa EXIF menunjukkan indikasi editan/manipulasi (>= 60%); promosi risiko MEDIUM/HIGH dan routing otomatis dinonaktifkan hingga diverifikasi manual.'
+        'Laporan ditahan di NEEDS REVIEW (AUTO HOLD) untuk verifikasi manual hambatan fisik pada trotoar/tactile paving; saran instansi Smart Routing disiapkan berstatus Menunggu Verifikasi.'
+      );
+    } else if (isTamperedNoExif) {
+      gateReasons.push(
+        'Laporan ditahan di status NEEDS REVIEW karena foto tanpa EXIF menunjukkan indikasi editan/manipulasi (>= 60%); tingkat risiko dibatasi sementara di LOW dan eksekusi routing otomatis ditahan hingga diverifikasi manual.'
       );
     } else if (hasLocalForensicAnomaly) {
+      const sigSuffix = activeForensicSignalLabel ? ` (${activeForensicSignalLabel})` : '';
       gateReasons.push(
-        'Laporan diarahkan ke NEEDS REVIEW untuk peninjauan manual petugas karena terdeteksi sinyal forensik lokal pendukung (copy-move/ELA/noise floor) — tidak ditolak otomatis agar laporan lapangan tetap dapat diverifikasi.'
+        `Laporan diarahkan ke NEEDS REVIEW untuk peninjauan manual petugas karena terdeteksi sinyal forensik lokal pendukung${sigSuffix} — tidak ditolak otomatis agar laporan lapangan tetap dapat diverifikasi.`
       );
     } else if (isUnverifiedSource && isLowDetectionConf) {
       if (preserveDrainageRisk) {
@@ -627,7 +781,7 @@ export function evaluateVerificationGate(params: {
         );
       } else {
         gateReasons.push(
-          'Bukti tanpa EXIF kamera terverifikasi (Unverified Source) dengan confidence deteksi di bawah 60% — ditahan di status NEEDS REVIEW (saran instansi ditampilkan berstatus Menunggu Verifikasi).'
+          'Bukti tanpa EXIF kamera terverifikasi (Unverified Source) dengan confidence deteksi di bawah 60% — ditahan di status NEEDS REVIEW (tingkat risiko dibatasi sementara di LOW dan saran instansi ditampilkan berstatus Menunggu Verifikasi).'
         );
       }
     } else {
@@ -646,8 +800,11 @@ export function evaluateVerificationGate(params: {
       blockAutoRouting: true,
       advisoryRoutingOnly: false,
       advisoryRoutingAgency: null,
+      advisoryRecommendations: [],
+      activeLocalForensicSignals: activeForensicSignalList,
       blockMediumHighRisk: true,
       preserveDrainageRisk: false,
+      suppressedFalsePositiveOoc: false,
       consistentWeakDetections: [],
       weakEvidenceSummary: null,
       targetReportStatus: 'REJECTED',
@@ -662,6 +819,21 @@ export function evaluateVerificationGate(params: {
     const advisoryRoutingAgency = advisoryRoutingOnly
       ? resolveAdvisoryRoutingAgency(category, description, consistentWeakDetections, null)
       : null;
+    const canProvideAdvisoryRecommendations = Boolean(
+      advisoryRoutingOnly &&
+        (hasConfirmedDamage ||
+          consistentWeakDetections.length > 0 ||
+          textQuality.isDomainAligned ||
+          isSidewalkBirdObstructionHold)
+    );
+    const advisoryRecommendations = canProvideAdvisoryRecommendations
+      ? buildAdvisoryHandlingRecommendations(
+          category,
+          description,
+          consistentWeakDetections,
+          isSidewalkBirdObstructionHold
+        )
+      : [];
 
     return {
       contentConsistency,
@@ -671,8 +843,11 @@ export function evaluateVerificationGate(params: {
       blockAutoRouting: true,
       advisoryRoutingOnly,
       advisoryRoutingAgency,
+      advisoryRecommendations,
+      activeLocalForensicSignals: activeForensicSignalList,
       blockMediumHighRisk: !preserveDrainageRisk,
       preserveDrainageRisk,
+      suppressedFalsePositiveOoc: isSidewalkBirdObstructionHold,
       consistentWeakDetections,
       weakEvidenceSummary,
       targetReportStatus: 'NEEDS_REVIEW',
@@ -698,8 +873,11 @@ export function evaluateVerificationGate(params: {
     blockAutoRouting: false,
     advisoryRoutingOnly: false,
     advisoryRoutingAgency: null,
+    advisoryRecommendations: [],
+    activeLocalForensicSignals: activeForensicSignalList,
     blockMediumHighRisk: false,
     preserveDrainageRisk: false,
+    suppressedFalsePositiveOoc: isSidewalkBirdObstructionHold,
     consistentWeakDetections,
     weakEvidenceSummary,
     targetReportStatus: 'VERIFICATION_REQUIRED',

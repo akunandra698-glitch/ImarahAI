@@ -28,7 +28,10 @@ export const runSmartRouting = (
     return 'Dinas Perhubungan (Dishub) - Sarana Prasarana Lalu Lintas';
   }
 
-  if (cat === 'SIDEWALK') {
+  if (cat === 'SIDEWALK' || cat === 'TROTOAR' || cat === 'PEDESTRIAN') {
+    if (lower.includes('pohon') || lower.includes('dahan') || lower.includes('ranting')) {
+      return 'Dinas Bina Marga - Bidang Kelengkapan Jalan & Trotoar (Koordinasi Pertamanan)';
+    }
     return 'Dinas Bina Marga - Bidang Kelengkapan Jalan & Trotoar';
   }
 

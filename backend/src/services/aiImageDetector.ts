@@ -89,6 +89,7 @@ export interface LocalForensicsBreakdown {
   };
   combined_score: number;
   triggered: boolean;
+  suppressed_uncorroborated?: boolean;
   triggered_signals: string[];
   summary_reasons: string[];
 }
@@ -363,6 +364,7 @@ export const TAMPER_NO_EXIF_REVIEW_THRESHOLD = 0.60;
 export const TAMPER_REVIEW_THRESHOLD = 0.78;
 export const TAMPER_CRITICAL_THRESHOLD = 0.85;
 export const LOCAL_FORENSIC_NO_EXIF_MEDIUM_THRESHOLD = 0.45;
+export const LOCAL_FORENSIC_CLASSIFIER_CORROBORATION_THRESHOLD = 0.45;
 
 export function isMissingCameraExifSignals(signals: string[] = []): boolean {
   const hasExplicitExif = signals.includes('CAMERA_EXIF_PRESENT');
@@ -371,12 +373,83 @@ export function isMissingCameraExifSignals(signals: string[] = []): boolean {
   return hasMissingFlag && !hasExplicitExif;
 }
 
+export function getActiveLocalForensicSignals(
+  localForensics: LocalForensicsBreakdown | null | undefined,
+  tamperedProb?: number | null
+): string[] {
+  if (!localForensics) return [];
+  const cm = localForensics.copy_move;
+  const ela = localForensics.multi_quality_ela;
+  const nf = localForensics.noise_floor;
+
+  const hasCopyMove = Boolean(cm?.detected && Number(cm.score || 0) >= 0.55);
+  const hasStrongCopyMove = Boolean(cm?.detected && Number(cm.score || 0) >= 0.70);
+  const hasRealElaDivergence = Boolean(ela?.triggered && Number(ela.divergence_z ?? 0) >= 1.0);
+  const hasAnyEla = Boolean(ela?.triggered);
+  const hasNoiseFloor = Boolean(nf?.triggered);
+
+  const isLowClassifierTamper =
+    typeof tamperedProb === 'number' &&
+    tamperedProb < LOCAL_FORENSIC_CLASSIFIER_CORROBORATION_THRESHOLD;
+
+  if (isLowClassifierTamper) {
+    // Konfirmasi ganda saat v4-casia-infra-ft-gpu masih rendah (< 45%):
+    // cegah false-positive Clone-Stamp/ELA tunggal pada pola berulang (kabel PJU, tactile paving, ubin, langit).
+    const hasDualConfirmation =
+      (hasStrongCopyMove && (hasRealElaDivergence || hasNoiseFloor)) ||
+      (hasRealElaDivergence && hasNoiseFloor);
+    if (!hasDualConfirmation) {
+      return [];
+    }
+    const active: string[] = [];
+    if (hasStrongCopyMove) active.push('COPY_MOVE_CLONE_DETECTED');
+    if (hasRealElaDivergence) active.push('MULTI_QUALITY_ELA_ANOMALY');
+    if (hasNoiseFloor) active.push('NOISE_FLOOR_ANOMALY');
+    return active;
+  }
+
+  const active: string[] = [];
+  if (hasCopyMove) active.push('COPY_MOVE_CLONE_DETECTED');
+  if (hasAnyEla) active.push('MULTI_QUALITY_ELA_ANOMALY');
+  if (hasNoiseFloor) active.push('NOISE_FLOOR_ANOMALY');
+  if (active.length === 0 && Array.isArray(localForensics.triggered_signals) && localForensics.triggered) {
+    return localForensics.triggered_signals;
+  }
+  return active;
+}
+
 export function isLocalForensicTriggered(
   localForensics: LocalForensicsBreakdown | null | undefined,
-  signals: string[] = []
+  signals: string[] = [],
+  tamperedProb?: number | null
 ): boolean {
   if (!localForensics) return false;
-  if (localForensics.triggered || localForensics.copy_move?.detected) return true;
+  const activeSignals = getActiveLocalForensicSignals(localForensics, tamperedProb);
+  if (activeSignals.length > 0) return true;
+
+  const isLowClassifierTamper =
+    typeof tamperedProb === 'number' &&
+    tamperedProb < LOCAL_FORENSIC_CLASSIFIER_CORROBORATION_THRESHOLD;
+
+  if (isLowClassifierTamper) {
+    // Tanpa EXIF + skor menengah: tetap syaratkan minimal 2 sub-sinyal forensik lokal yang sama-sama terelevasi (>= 0.45)
+    if (
+      isMissingCameraExifSignals(signals) &&
+      typeof localForensics.combined_score === 'number' &&
+      localForensics.combined_score >= LOCAL_FORENSIC_NO_EXIF_MEDIUM_THRESHOLD
+    ) {
+      const elevatedCount = [
+        Number(localForensics.copy_move?.score || 0) >= 0.45,
+        Number(localForensics.multi_quality_ela?.score || 0) >= 0.45 &&
+          Number(localForensics.multi_quality_ela?.divergence_z ?? 0) >= 0.9,
+        Number(localForensics.noise_floor?.score || 0) >= 0.45,
+      ].filter(Boolean).length;
+      return elevatedCount >= 2;
+    }
+    return false;
+  }
+
+  if (localForensics.triggered) return true;
   if (
     isMissingCameraExifSignals(signals) &&
     typeof localForensics.combined_score === 'number' &&
@@ -425,7 +498,8 @@ export const formatImageAnalysisSummary = (params: {
   const regions = params.anomalyRegions || [];
   const signals = params.signals || [];
   const localForensics = params.localForensics || null;
-  const hasLocalForensicTrigger = isLocalForensicTriggered(localForensics, signals);
+  const activeLocalSignals = getActiveLocalForensicSignals(localForensics, tpP);
+  const hasLocalForensicTrigger = isLocalForensicTriggered(localForensics, signals, tpP);
 
   const modelKeys = params.models ? Object.keys(params.models) : [];
   const aiModelName =
@@ -504,7 +578,7 @@ export const formatImageAnalysisSummary = (params: {
         reason = `Model ${aiModelName} mencatat skor FAKE (AI) sebesar ${((aiP ?? 0.5) * 100).toFixed(1)}% (REAL: ${((realP ?? 0.5) * 100).toFixed(1)}%) pada zona ambang tengah (50%–74%). Perlu verifikasi manual petugas terhadap keaslian seluruh citra.`;
       }
     } else if (hasLocalForensicTrigger && (tpP ?? 0) < TAMPER_REVIEW_THRESHOLD) {
-      const lfSignals = localForensics?.triggered_signals || [];
+      const lfSignals = activeLocalSignals.length > 0 ? activeLocalSignals : localForensics?.triggered_signals || [];
       if (lfSignals.includes('COPY_MOVE_CLONE_DETECTED')) {
         imageAnalysisSublabel = 'Indikasi Clone-Stamp / Copy-Move Lokal — Perlu Verifikasi Manual';
       } else if (lfSignals.includes('NOISE_FLOOR_ANOMALY')) {
@@ -660,7 +734,7 @@ export const mapAuthenticityToAssessment = (
   const hasTamperedNoExif =
     missingExif && tamperedProb !== null && tamperedProb >= TAMPER_NO_EXIF_REVIEW_THRESHOLD;
   const localForensics: LocalForensicsBreakdown | null = authenticity?.local_forensics || null;
-  const hasLocalForensicTrigger = isLocalForensicTriggered(localForensics, signals);
+  const hasLocalForensicTrigger = isLocalForensicTriggered(localForensics, signals, tamperedProb);
 
   if (
     rawStatus === 'LIKELY_AUTHENTIC' ||

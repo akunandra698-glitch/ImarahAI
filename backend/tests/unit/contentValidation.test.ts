@@ -524,6 +524,193 @@ describe('Backend Content Validation & Verification Gate', () => {
     expect(quality).toBe('LOW');
   });
 
+  it('prevents false-positive single-bird OOC AUTO_REJECT on SIDEWALK and routes to NEEDS_REVIEW / AUTO_HOLD with advisory agency (MJ-2026-197838 profile)', () => {
+    const decision = evaluateVerificationGate({
+      description: 'trotoar kehalang pohon dan gulungan kabel di jalur tactile paving',
+      category: 'SIDEWALK',
+      subcategory: 'BLOCKED_SIDEWALK',
+      locationConsistency: 'CONSISTENT',
+      overallAiAssessment: 'POTENTIALLY_EDITED',
+      hasAiMetadata: false,
+      hasCameraExif: false,
+      missingCameraExif: true,
+      tamperedProb: 0.7888,
+      maxVisionConfidence: 0.6803,
+      confirmedDamageCount: 1,
+      visualContext: {
+        status: 'OUT_OF_CONTEXT',
+        is_out_of_context: true,
+        reason: 'Foto didominasi objek non-infrastruktur (bird) di luar konteks laporan fasilitas/jalan (confidence kerusakan maks. 68%).',
+        negative_objects: [{ class: 'bird', confidence: 0.5348, area_ratio: 0.3295, source_model: 'yolo11n.pt' }],
+        street_context_objects: [{ class: 'car', confidence: 0.8901, source_model: 'yolo11n.pt' }],
+        max_damage_confidence: 0.6803,
+        confirmed_damage_count: 1,
+      },
+      hasDuplicates: false,
+      allEvidenceValid: true,
+      evidenceCount: 1,
+    });
+
+    expect(decision.contentConsistency).toBe('NEEDS_MANUAL_REVIEW');
+    expect(decision.contentConsistency).not.toBe('OUT_OF_CONTEXT');
+    expect(decision.gateAction).toBe('AUTO_HOLD');
+    expect(decision.gateAction).not.toBe('AUTO_REJECT');
+    expect(decision.targetReportStatus).toBe('NEEDS_REVIEW');
+    expect(decision.suppressedFalsePositiveOoc).toBe(true);
+    expect(decision.advisoryRoutingOnly).toBe(true);
+    expect(decision.advisoryRoutingAgency).toContain('Dinas Bina Marga - Bidang Kelengkapan Jalan & Trotoar');
+    expect(decision.gateReasons.some((r) => r.toLowerCase().includes('hambatan fisik'))).toBe(true);
+
+    // Genuine multi-class non-infrastructure (e.g., bird + cat indoor) on SIDEWALK must STILL AUTO_REJECT
+    const genuineOoc = evaluateVerificationGate({
+      description: 'trotoar rusak di depan gang',
+      category: 'SIDEWALK',
+      locationConsistency: 'CONSISTENT',
+      overallAiAssessment: 'LIKELY_AUTHENTIC',
+      hasAiMetadata: false,
+      hasCameraExif: false,
+      missingCameraExif: true,
+      maxVisionConfidence: 0.25,
+      confirmedDamageCount: 0,
+      visualContext: {
+        status: 'OUT_OF_CONTEXT',
+        is_out_of_context: true,
+        reason: 'Foto didominasi objek non-infrastruktur (bird, cat) di luar konteks.',
+        negative_objects: [
+          { class: 'bird', confidence: 0.85, area_ratio: 0.22 },
+          { class: 'cat', confidence: 0.82, area_ratio: 0.25 },
+        ],
+        max_damage_confidence: 0.25,
+        confirmed_damage_count: 0,
+      },
+    });
+    expect(genuineOoc.contentConsistency).toBe('OUT_OF_CONTEXT');
+    expect(genuineOoc.gateAction).toBe('AUTO_REJECT');
+    expect(genuineOoc.suppressedFalsePositiveOoc).toBe(false);
+
+    // Clear OOC (food, selfie, screenshot/screen) must STILL trigger OUT_OF_CONTEXT + AUTO_REJECT
+    for (const oocCase of [
+      { label: 'food', neg: [{ class: 'pizza', confidence: 0.88, area_ratio: 0.42 }] },
+      { label: 'selfie', neg: [{ class: 'person', confidence: 0.91, area_ratio: 0.48 }] },
+      { label: 'screenshot', neg: [{ class: 'laptop', confidence: 0.84, area_ratio: 0.36 }] },
+    ]) {
+      const oocDecision = evaluateVerificationGate({
+        description: 'trotoar rusak di depan rumah',
+        category: 'SIDEWALK',
+        locationConsistency: 'CONSISTENT',
+        overallAiAssessment: 'LIKELY_AUTHENTIC',
+        hasAiMetadata: false,
+        hasCameraExif: false,
+        missingCameraExif: true,
+        maxVisionConfidence: 0.2,
+        confirmedDamageCount: 0,
+        visualContext: {
+          status: 'OUT_OF_CONTEXT',
+          is_out_of_context: true,
+          reason: `Foto didominasi objek non-infrastruktur (${oocCase.label}).`,
+          negative_objects: oocCase.neg,
+          max_damage_confidence: 0.2,
+          confirmed_damage_count: 0,
+        },
+      });
+      expect(oocDecision.contentConsistency).toBe('OUT_OF_CONTEXT');
+      expect(oocDecision.gateAction).toBe('AUTO_REJECT');
+    }
+  });
+
+  it('requires dual confirmation when v4-casia-infra-ft-gpu tampered_prob < 0.45 so repeating textures (PJU cables, tactile tiles, sky ELA) do not trigger aggressive Clone-Stamp badge', () => {
+    // Case A: Repeating PJU cables (block_16x16 + ELA div_z=0.50 < 1.0, tampered_prob=0.2714 < 0.45) -> MJ-2026-816950
+    const pjuMapped = mapAuthenticityToAssessment(
+      {
+        status: 'NEEDS_MANUAL_REVIEW',
+        ai_generated_prob: 0.0507,
+        tampered_prob: 0.2714,
+        local_forensics: {
+          copy_move: { detected: true, score: 0.98, matched_pairs: 51, mean_similarity: 0.993, method: 'block_16x16' },
+          multi_quality_ela: { score: 0.88, peak_z: 3.47, divergence_z: 0.50, triggered: true },
+          noise_floor: { score: 0, triggered: false, anomaly_type: 'NORMAL' },
+          combined_score: 0.98,
+          triggered: true,
+          triggered_signals: ['COPY_MOVE_CLONE_DETECTED', 'MULTI_QUALITY_ELA_ANOMALY'],
+          summary_reasons: ['Blok berulang pada kabel PJU.'],
+        },
+      },
+      ['MISSING_CAMERA_EXIF']
+    );
+    expect(pjuMapped.assessment).toBe('LIKELY_AUTHENTIC');
+    expect(pjuMapped.imageAnalysisSublabel).not.toContain('Clone-Stamp');
+
+    // Case B: Repeating tactile tiles on sidewalk (sift 7 pts, ELA=false, NF=false, tampered_prob=0.4235 < 0.45) -> MJ-2026-261915
+    const tileMapped = mapAuthenticityToAssessment(
+      {
+        status: 'NEEDS_MANUAL_REVIEW',
+        ai_generated_prob: 0.0107,
+        tampered_prob: 0.4235,
+        local_forensics: {
+          copy_move: { detected: true, score: 0.702, matched_pairs: 7, mean_similarity: 0.575, method: 'sift_rotated_or_scaled' },
+          multi_quality_ela: { score: 0.178, peak_z: 2.46, divergence_z: 0.98, triggered: false },
+          noise_floor: { score: 0, triggered: false, anomaly_type: 'NORMAL' },
+          combined_score: 0.702,
+          triggered: true,
+          triggered_signals: ['COPY_MOVE_CLONE_DETECTED'],
+          summary_reasons: ['Pola ubin berulang.'],
+        },
+      },
+      ['MISSING_CAMERA_EXIF']
+    );
+    expect(tileMapped.assessment).toBe('LIKELY_AUTHENTIC');
+    expect(tileMapped.imageAnalysisSublabel).not.toContain('Clone-Stamp');
+
+    // Case C: Single ELA deviation only (copy_move=false, NF=false, tampered_prob=0.3921 < 0.45) -> MJ-2026-635057
+    const elaOnlyMapped = mapAuthenticityToAssessment(
+      {
+        status: 'NEEDS_MANUAL_REVIEW',
+        ai_generated_prob: 0.214,
+        tampered_prob: 0.3921,
+        local_forensics: {
+          copy_move: { detected: false, score: 0, matched_pairs: 0 },
+          multi_quality_ela: { score: 0.95, peak_z: 2.99, divergence_z: 3.29, triggered: true },
+          noise_floor: { score: 0, triggered: false, anomaly_type: 'NORMAL' },
+          combined_score: 0.95,
+          triggered: true,
+          triggered_signals: ['MULTI_QUALITY_ELA_ANOMALY'],
+          summary_reasons: ['Deviasi ELA tunggal pada atap halte.'],
+        },
+      },
+      ['MISSING_CAMERA_EXIF']
+    );
+    expect(elaOnlyMapped.assessment).toBe('LIKELY_AUTHENTIC');
+  });
+
+  it('builds dynamic GATE AUTO HOLD reasons citing ONLY actually triggered forensic signals and provides advisoryRecommendations on valid AUTO_HOLD', () => {
+    const elaOnlyHold = evaluateVerificationGate({
+      description: 'halte rusak di jalan utama',
+      category: 'PUBLIC_FACILITY',
+      locationConsistency: 'CONSISTENT',
+      overallAiAssessment: 'NEEDS_MANUAL_REVIEW',
+      hasAiMetadata: false,
+      hasCameraExif: false,
+      missingCameraExif: true,
+      tamperedProb: 0.52,
+      hasLocalForensicAnomaly: true,
+      localForensicSignals: ['MULTI_QUALITY_ELA_ANOMALY'],
+      localForensicSummary: 'Multi-quality ELA mencatat anomali residual kompresi (3.0σ, divergensi 3.3σ).',
+      maxVisionConfidence: 0.54,
+      confirmedDamageCount: 0,
+      weakDetections: [{ class: 'damaged bus stop', confidence: 0.54, model: 'v3-cos40007-gpu' }],
+    });
+
+    expect(elaOnlyHold.gateAction).toBe('AUTO_HOLD');
+    expect(elaOnlyHold.activeLocalForensicSignals).toEqual(['MULTI_QUALITY_ELA_ANOMALY']);
+    const joinedReasons = elaOnlyHold.gateReasons.join(' ');
+    expect(joinedReasons).toContain('Multi-Quality ELA');
+    expect(joinedReasons).not.toContain('copy-move/ELA/noise floor');
+    expect(joinedReasons).not.toContain('Copy-Move / Clone-Stamp');
+    expect(joinedReasons).not.toContain('Noise Floor');
+    expect(elaOnlyHold.advisoryRecommendations.length).toBeGreaterThan(0);
+    expect(elaOnlyHold.advisoryRoutingOnly).toBe(true);
+  });
+
   it('preserves AI_METADATA_DETECTED override even when local forensics is normal', () => {
     const mapped = mapAuthenticityToAssessment(
       {

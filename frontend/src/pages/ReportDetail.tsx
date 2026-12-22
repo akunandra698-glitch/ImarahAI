@@ -628,26 +628,36 @@ const ReportDetail: React.FC = () => {
     .filter(Boolean)
     .join(' ');
 
-  const isOutOfContext = Boolean(
-    visualContext?.is_out_of_context ||
-      String(visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT' ||
-      report.outOfContext === true ||
-      report.verification?.contentConsistency === 'OUT_OF_CONTEXT' ||
-      /out[_ ]of[_ ]context|non[- ]infrastruktur|luar konteks|foto tidak relevan|potret|selfie|pemandangan alam|dominasi (orang|wajah|vegetasi|alam)/i.test(
-        combinedContextText
-      )
+  const isSuppressedFalsePositiveOoc = Boolean(
+    gateSummary?.suppressedFalsePositiveOoc ||
+      visualContext?.requires_physical_obstruction_review ||
+      (Array.isArray(visualContext?.suppressed_ooc_labels) && visualContext.suppressed_ooc_labels.length > 0)
   );
 
+  const isOutOfContext =
+    !isSuppressedFalsePositiveOoc &&
+    Boolean(
+      visualContext?.is_out_of_context ||
+        String(visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT' ||
+        report.outOfContext === true ||
+        report.verification?.contentConsistency === 'OUT_OF_CONTEXT' ||
+        (gateSummary?.gateAction !== 'AUTO_HOLD' &&
+          gateSummary?.gateAction !== 'ALLOW' &&
+          /out[_ ]of[_ ]context|non[- ]infrastruktur|luar konteks|foto tidak relevan|potret|selfie|pemandangan alam|dominasi (orang|wajah|vegetasi|alam)/i.test(
+            combinedContextText
+          ))
+    );
+
+  const effectiveGateAction = gateSummary?.gateAction || parsedAuthDetails?.gateAction || null;
   const isAutoRejected =
-    gateSummary?.gateAction === 'AUTO_REJECT' ||
-    parsedAuthDetails?.gateAction === 'AUTO_REJECT' ||
-    report.status === 'REJECTED' ||
-    report.verificationStatus === 'REJECTED';
+    effectiveGateAction === 'AUTO_REJECT' ||
+    (effectiveGateAction !== 'AUTO_HOLD' &&
+      effectiveGateAction !== 'ALLOW' &&
+      (report.status === 'REJECTED' || report.verificationStatus === 'REJECTED'));
 
   const isAutoHeld =
     !isAutoRejected &&
-    (gateSummary?.gateAction === 'AUTO_HOLD' ||
-      parsedAuthDetails?.gateAction === 'AUTO_HOLD');
+    (effectiveGateAction === 'AUTO_HOLD' || report.status === 'NEEDS_REVIEW');
 
   const isContextBlockedOrRejected = isOutOfContext || isAutoRejected;
 
@@ -718,6 +728,18 @@ const ReportDetail: React.FC = () => {
     !isContextBlockedOrRejected &&
       advisoryRoutingAgency &&
       (gateSummary?.advisoryRoutingOnly || isAutoHeld || report.status === 'NEEDS_REVIEW')
+  );
+  const advisoryRecommendations: string[] =
+    !isContextBlockedOrRejected &&
+    isAutoHeld &&
+    Array.isArray(gateSummary?.advisoryRecommendations)
+      ? gateSummary.advisoryRecommendations
+      : [];
+  const isRiskCappedByGate = Boolean(
+    isAutoHeld &&
+      !preserveDrainageRisk &&
+      report.aiRiskLevel === 'LOW' &&
+      (gateSummary?.blockMediumHighRisk !== false)
   );
 
   const isGateBlocked =
@@ -811,10 +833,67 @@ const ReportDetail: React.FC = () => {
     }
 
     const localForensics: any = details?.localForensics || details?.local_forensics || null;
-    const hasLocalForensicTrigger =
-      Boolean(localForensics?.triggered) ||
-      Boolean(localForensics?.copy_move?.detected) ||
-      ((missingCameraExif || !hasCameraExif) && Number(localForensics?.combined_score || 0) >= 0.45);
+    const isLowClassifierTamper = tamperedProb !== null && tamperedProb < 0.45;
+    const cmInfo = localForensics?.copy_move;
+    const elaInfo = localForensics?.multi_quality_ela;
+    const nfInfo = localForensics?.noise_floor;
+    const hasStrongCopyMove = Boolean(cmInfo?.detected && Number(cmInfo.score || 0) >= 0.70);
+    const hasRealElaDivergence = Boolean(elaInfo?.triggered && Number(elaInfo.divergence_z ?? 0) >= 1.0);
+    const hasNoiseFloorTrig = Boolean(nfInfo?.triggered);
+    const hasDualLocalConfirm =
+      (hasStrongCopyMove && (hasRealElaDivergence || hasNoiseFloorTrig)) ||
+      (hasRealElaDivergence && hasNoiseFloorTrig);
+
+    const activeLocalSignals: string[] = (() => {
+      if (!localForensics) return [];
+      if (isLowClassifierTamper) {
+        if (!hasDualLocalConfirm) return [];
+        const list: string[] = [];
+        if (hasStrongCopyMove) list.push('COPY_MOVE_CLONE_DETECTED');
+        if (hasRealElaDivergence) list.push('MULTI_QUALITY_ELA_ANOMALY');
+        if (hasNoiseFloorTrig) list.push('NOISE_FLOOR_ANOMALY');
+        return list;
+      }
+      const list: string[] = [];
+      if (cmInfo?.detected && Number(cmInfo.score || 0) >= 0.55) list.push('COPY_MOVE_CLONE_DETECTED');
+      if (elaInfo?.triggered) list.push('MULTI_QUALITY_ELA_ANOMALY');
+      if (nfInfo?.triggered) list.push('NOISE_FLOOR_ANOMALY');
+      if (list.length === 0 && localForensics.triggered && Array.isArray(localForensics.triggered_signals)) {
+        return localForensics.triggered_signals;
+      }
+      return list;
+    })();
+
+    const elevatedSubCount = [
+      Number(cmInfo?.score || 0) >= 0.45,
+      Number(elaInfo?.score || 0) >= 0.45 && Number(elaInfo?.divergence_z ?? 0) >= 0.9,
+      Number(nfInfo?.score || 0) >= 0.45,
+    ].filter(Boolean).length;
+
+    const hasLocalForensicTrigger = isLowClassifierTamper
+      ? activeLocalSignals.length > 0 ||
+        ((missingCameraExif || !hasCameraExif) &&
+          Number(localForensics?.combined_score || 0) >= 0.45 &&
+          elevatedSubCount >= 2)
+      : activeLocalSignals.length > 0 ||
+        Boolean(localForensics?.triggered) ||
+        ((missingCameraExif || !hasCameraExif) && Number(localForensics?.combined_score || 0) >= 0.45);
+
+    const localForensicSuppressedUncorroborated = Boolean(
+      isLowClassifierTamper &&
+        !hasLocalForensicTrigger &&
+        (cmInfo?.detected || elaInfo?.triggered || nfInfo?.triggered || localForensics?.suppressed_uncorroborated)
+    );
+
+    const activeLocalSignalLabels = activeLocalSignals.map((sig) =>
+      sig === 'COPY_MOVE_CLONE_DETECTED'
+        ? 'Copy-Move / Clone-Stamp'
+        : sig === 'MULTI_QUALITY_ELA_ANOMALY'
+          ? 'Multi-Quality ELA (Q95/Q85/Q75)'
+          : sig === 'NOISE_FLOOR_ANOMALY'
+            ? 'Noise Floor'
+            : formatEnumLabel(sig)
+    );
 
     const isTamperedNoExif =
       (missingCameraExif || !hasCameraExif) &&
@@ -973,9 +1052,12 @@ const ReportDetail: React.FC = () => {
         imageAnalysisSublabel = 'Indikasi Menengah Generasi AI (Zona Review 50%–74%)';
         indicatorMode = 'FULL_FRAME_AI';
       } else if (hasLocalForensicTrigger && tpP < TAMPER_REVIEW_THRESHOLD) {
-        const lfSignals: string[] = Array.isArray(localForensics?.triggered_signals)
-          ? localForensics.triggered_signals
-          : [];
+        const lfSignals: string[] =
+          activeLocalSignals.length > 0
+            ? activeLocalSignals
+            : Array.isArray(localForensics?.triggered_signals)
+              ? localForensics.triggered_signals
+              : [];
         if (lfSignals.includes('COPY_MOVE_CLONE_DETECTED')) {
           imageAnalysisSublabel = 'Indikasi Clone-Stamp / Copy-Move Lokal — Perlu Verifikasi Manual';
         } else if (lfSignals.includes('NOISE_FLOOR_ANOMALY')) {
@@ -1104,6 +1186,8 @@ const ReportDetail: React.FC = () => {
       isTamperedNoExif,
       localForensics,
       hasLocalForensicTrigger,
+      localForensicSuppressedUncorroborated,
+      activeLocalSignalLabels,
       models,
       aiModelLabel,
       tpModelLabel,
@@ -1218,7 +1302,11 @@ const ReportDetail: React.FC = () => {
                 <CardTitle>Bukti Visual & Lokalisasi Analisis Citra</CardTitle>
                 <CardDescription className="text-xs mt-1">
                   {evidenceViewMode === 'DAMAGE'
-                    ? 'Kotak pembatas (bounding box) deteksi kerusakan infrastruktur dari model YOLO (>= 60%)'
+                    ? totalConfirmedDamageDetections > 0
+                      ? 'Kotak pembatas (bounding box) deteksi kerusakan infrastruktur terkonfirmasi dari model YOLO (>= 60%)'
+                      : consistentWeakDetections.length > 0 && !isContextBlockedOrRejected
+                        ? 'Kotak kandidat putus-putus (< 60%) yang konsisten dengan laporan — menunggu verifikasi visual petugas'
+                        : 'Pratinjau deteksi objek kerusakan infrastruktur dari model YOLO (ambang klaim otomatis >= 60%)'
                     : evidenceViewMode === 'ORIGINAL'
                       ? 'Menampilkan foto bukti asli tanpa lapisan overlay analisis'
                       : imgAnalysis.indicatorMode === 'LOCAL_ANOMALY_BOXES'
@@ -1599,8 +1687,16 @@ const ReportDetail: React.FC = () => {
                             <div className="rounded-md bg-surface-muted/80 border border-border p-3 text-xs space-y-2">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="font-semibold text-text-primary flex items-center gap-1.5">
-                                  <Target className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                                  Legenda Deteksi Kerusakan YOLO ({confirmedDamageItems.length} terkonfirmasi &ge; 60%)
+                                  <Target
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      confirmedDamageItems.length > 0 ? 'text-rose-600' : 'text-amber-600'
+                                    }`}
+                                  />
+                                  {confirmedDamageItems.length > 0
+                                    ? `Legenda Deteksi Kerusakan YOLO (${confirmedDamageItems.length} terkonfirmasi >= 60%)`
+                                    : weakCandidateItems.length > 0
+                                      ? `Legenda Kandidat Deteksi Visual YOLO (${weakCandidateItems.length} kandidat konsisten < 60%, menunggu verifikasi)`
+                                      : 'Legenda Deteksi Kerusakan YOLO (0 terkonfirmasi >= 60%)'}
                                 </span>
                                 {dims && (
                                   <span className="text-[10px] text-text-muted font-mono">
@@ -1700,8 +1796,8 @@ const ReportDetail: React.FC = () => {
                                     : formatEnumLabel(imgAnalysis.status)}
                                 </strong>
                                 ). Kotak putus-putus di atas merupakan <strong>indikasi area anomali lokal (perkiraan daerah yang perlu diperiksa)</strong> hasil analisis{' '}
-                                {imgAnalysis.hasLocalForensicTrigger
-                                  ? 'copy-move / clone-stamp, multi-quality ELA (Q95/Q85/Q75), & perbandingan noise floor lokal'
+                                {imgAnalysis.hasLocalForensicTrigger && imgAnalysis.activeLocalSignalLabels.length > 0
+                                  ? imgAnalysis.activeLocalSignalLabels.join(' & ')
                                   : 'deviasi kompresi & variansi tekstur (ELA Grid 8x8)'}:
                               </p>
                               {imgAnalysis.anomalyRegions.length > 0 && (
@@ -1794,9 +1890,11 @@ const ReportDetail: React.FC = () => {
                   <p className="text-[11px] leading-snug opacity-90">
                     {preserveDrainageRisk
                       ? 'Laporan ditahan untuk verifikasi manual (tanpa EXIF / confidence < 60%). Penurunan Kualitas Bukti dipisahkan dari Risiko operasional drainase, dan saran instansi Smart Routing disiapkan berstatus Menunggu Verifikasi.'
-                      : isAdvisoryRouting
-                        ? 'Eksekusi routing otomatis ditahan hingga diverifikasi petugas; saran instansi tujuan ditampilkan di bawah dengan status Menunggu Verifikasi.'
-                        : 'Promosi risiko ke MEDIUM/HIGH dan routing penanganan instansi dinonaktifkan otomatis hingga diverifikasi petugas.'}
+                      : isRiskCappedByGate
+                        ? 'Tingkat risiko dibatasi sementara di LOW dan eksekusi routing otomatis ditahan hingga diverifikasi petugas; saran awal & instansi tujuan disiapkan di bawah berstatus Menunggu Verifikasi.'
+                        : isAdvisoryRouting
+                          ? 'Eksekusi routing otomatis ditahan hingga diverifikasi petugas; saran instansi tujuan ditampilkan di bawah dengan status Menunggu Verifikasi.'
+                          : 'Tingkat risiko dibatasi sementara di LOW dan routing penanganan instansi dinonaktifkan otomatis hingga diverifikasi petugas.'}
                   </p>
                   {gateReasons.length > 0 && (
                     <ul className="list-disc pl-4 space-y-0.5 text-[11px] leading-snug">
@@ -1815,7 +1913,7 @@ const ReportDetail: React.FC = () => {
                     variant={
                       report.aiRiskLevel === 'HIGH' || report.aiRiskLevel === 'CRITICAL'
                         ? 'danger'
-                        : report.aiRiskLevel === 'MEDIUM'
+                        : report.aiRiskLevel === 'MEDIUM' || isRiskCappedByGate
                           ? 'warning'
                           : report.aiRiskLevel === 'LOW'
                             ? 'success'
@@ -1825,6 +1923,11 @@ const ReportDetail: React.FC = () => {
                   >
                     {formatEnumLabel(report.aiRiskLevel, 'PENDING')}
                   </Badge>
+                  {isRiskCappedByGate && (
+                    <p className="text-[10px] text-amber-800 text-center mt-1 leading-tight font-medium">
+                      Dibatasi Gate (Menunggu Verifikasi)
+                    </p>
+                  )}
                 </div>
                 <div className="bg-surface p-3 rounded-md border border-border/50">
                   <p className="text-[10px] uppercase font-bold text-text-muted mb-1">Kategori</p>
@@ -1840,11 +1943,29 @@ const ReportDetail: React.FC = () => {
                       <li key={i} className="leading-relaxed">{rec}</li>
                     ))}
                   </ul>
+                ) : isAutoHeld && !isContextBlockedOrRejected && advisoryRecommendations.length > 0 ? (
+                  <div className="bg-amber-50/90 border border-amber-300 rounded p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase text-amber-900">
+                        Tindak Lanjut Awal
+                      </span>
+                      <Badge variant="warning" className="text-[10px] shrink-0">
+                        Saran Awal (Menunggu Verifikasi Petugas)
+                      </Badge>
+                    </div>
+                    <ul className="text-xs text-amber-950 space-y-1 pl-4 list-disc marker:text-amber-600">
+                      {advisoryRecommendations.map((rec: string, i: number) => (
+                        <li key={i} className="leading-relaxed">{rec}</li>
+                      ))}
+                    </ul>
+                  </div>
                 ) : (
                   <div className="bg-surface-muted text-text-secondary text-xs p-2.5 rounded border border-border leading-snug">
-                    {isGateBlocked
-                      ? 'Tidak ada rekomendasi penanganan lapangan otomatis — laporan ditahan/ditolak oleh gate verifikasi.'
-                      : 'Menunggu verifikasi petugas sebelum penetapan tindak lanjut.'}
+                    {isContextBlockedOrRejected
+                      ? 'Tidak ada rekomendasi penanganan lapangan — laporan ditolak otomatis oleh gate verifikasi.'
+                      : isGateBlocked
+                        ? 'Penugasan lapangan otomatis ditahan hingga petugas menyelesaikan verifikasi manual.'
+                        : 'Menunggu verifikasi petugas sebelum penetapan tindak lanjut.'}
                   </div>
                 )}
               </div>
@@ -2324,7 +2445,7 @@ const ReportDetail: React.FC = () => {
                     {/* Localization Summary & Quick Overlay Toggle */}
                     {imgAnalysis.localForensics && (
                       <div className="pt-2 border-t border-border/60 space-y-1.5">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] font-bold uppercase text-text-secondary">
                             Sinyal Forensik Lokal Pendukung
                           </span>
@@ -2332,7 +2453,11 @@ const ReportDetail: React.FC = () => {
                             variant={imgAnalysis.hasLocalForensicTrigger ? 'warning' : 'default'}
                             className="text-[10px]"
                           >
-                            {imgAnalysis.hasLocalForensicTrigger ? 'Anomali Lokal Terdeteksi' : 'Normal'}
+                            {imgAnalysis.hasLocalForensicTrigger
+                              ? 'Anomali Lokal Terkonfirmasi'
+                              : imgAnalysis.localForensicSuppressedUncorroborated
+                                ? 'Normal (Tanpa Konfirmasi Ganda)'
+                                : 'Normal'}
                           </Badge>
                         </div>
                         <div className="grid grid-cols-1 gap-1 text-[11px]">
@@ -2340,11 +2465,17 @@ const ReportDetail: React.FC = () => {
                             <span className="text-text-secondary">Copy-Move / Clone-Stamp</span>
                             <span
                               className={`font-semibold text-right ${
-                                imgAnalysis.localForensics.copy_move?.detected ? 'text-amber-700' : 'text-success'
+                                imgAnalysis.localForensics.copy_move?.detected
+                                  ? imgAnalysis.hasLocalForensicTrigger
+                                    ? 'text-amber-700'
+                                    : 'text-text-secondary'
+                                  : 'text-success'
                               }`}
                             >
                               {imgAnalysis.localForensics.copy_move?.detected
-                                ? `Terdeteksi (${imgAnalysis.localForensics.copy_move.matched_pairs} titik · ${Math.round((imgAnalysis.localForensics.copy_move.mean_similarity || 0) * 100)}%${imgAnalysis.localForensics.copy_move.near_damage_roi ? ' · ROI' : ''})`
+                                ? imgAnalysis.hasLocalForensicTrigger
+                                  ? `Terdeteksi (${imgAnalysis.localForensics.copy_move.matched_pairs} titik · ${Math.round((imgAnalysis.localForensics.copy_move.mean_similarity || 0) * 100)}%${imgAnalysis.localForensics.copy_move.near_damage_roi ? ' · ROI' : ''})`
+                                  : `Pola Berulang (${imgAnalysis.localForensics.copy_move.matched_pairs} titik · Tanpa Konfirmasi Ganda)`
                                 : 'Tidak Terdeteksi'}
                             </span>
                           </div>
@@ -2353,20 +2484,28 @@ const ReportDetail: React.FC = () => {
                             const elaPeakZ = Number(mqEla?.peak_z ?? 0);
                             const elaDivZ = Number(mqEla?.divergence_z ?? 0);
                             const elaScore = Number(mqEla?.score ?? 0);
-                            const elaElevated = Boolean(mqEla?.triggered) || elaPeakZ >= 2.5 || elaScore >= 0.45;
+                            const elaConfirmed = Boolean(mqEla?.triggered) && imgAnalysis.hasLocalForensicTrigger;
+                            const elaSingleOnly = Boolean(mqEla?.triggered) && !imgAnalysis.hasLocalForensicTrigger;
+                            const elaElevated = !elaSingleOnly && (elaConfirmed || (elaPeakZ >= 2.5 && elaDivZ >= 1.0) || (elaScore >= 0.45 && elaDivZ >= 1.0));
                             return (
                               <div className="flex justify-between items-center gap-2 bg-surface px-2 py-1 rounded border border-border/60">
                                 <span className="text-text-secondary">Multi-Quality ELA (Q95/Q85/Q75)</span>
                                 <span
                                   className={`font-semibold text-right ${
-                                    elaElevated ? 'text-amber-700' : 'text-success'
+                                    elaConfirmed || elaElevated
+                                      ? 'text-amber-700'
+                                      : elaSingleOnly
+                                        ? 'text-text-secondary'
+                                        : 'text-success'
                                   }`}
                                 >
-                                  {mqEla?.triggered
+                                  {elaConfirmed
                                     ? `Anomali (${elaPeakZ}σ · div ${elaDivZ}σ)`
-                                    : elaElevated
-                                      ? `Elevasi (${elaPeakZ}σ · div ${elaDivZ}σ)`
-                                      : `Normal (${elaPeakZ}σ)`}
+                                    : elaSingleOnly
+                                      ? `Deviasi Tunggal (${elaPeakZ}σ · Tanpa Konfirmasi Ganda)`
+                                      : elaElevated
+                                        ? `Elevasi (${elaPeakZ}σ · div ${elaDivZ}σ)`
+                                        : `Normal (${elaPeakZ}σ)`}
                                 </span>
                               </div>
                             );
@@ -2375,7 +2514,11 @@ const ReportDetail: React.FC = () => {
                             <span className="text-text-secondary">Noise Floor (Dalam vs Luar ROI)</span>
                             <span
                               className={`font-semibold text-right ${
-                                imgAnalysis.localForensics.noise_floor?.triggered ? 'text-amber-700' : 'text-success'
+                                imgAnalysis.localForensics.noise_floor?.triggered
+                                  ? imgAnalysis.hasLocalForensicTrigger
+                                    ? 'text-amber-700'
+                                    : 'text-text-secondary'
+                                  : 'text-success'
                               }`}
                             >
                               {imgAnalysis.localForensics.noise_floor?.triggered
@@ -2386,6 +2529,11 @@ const ReportDetail: React.FC = () => {
                             </span>
                           </div>
                         </div>
+                        {imgAnalysis.localForensicSuppressedUncorroborated && (
+                          <p className="text-[10px] text-text-muted leading-snug">
+                            Skor manipulasi level citra (&lt; 45%) rendah tanpa konfirmasi ganda antar sinyal forensik, sehingga pola berulang (kabel/ubin/langit kontras tinggi) tidak dinaikkan sebagai indikasi Clone-Stamp.
+                          </p>
+                        )}
                       </div>
                     )}
 

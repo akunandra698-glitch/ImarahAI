@@ -7,12 +7,15 @@ import {
   mapAuthenticityToAssessment,
   formatImageAnalysisSummary,
   runAiImageDetection,
+  getActiveLocalForensicSignals,
   isLocalForensicTriggered,
   TAMPER_NO_EXIF_REVIEW_THRESHOLD,
 } from '../services/aiImageDetector';
 import {
   DAMAGE_CLAIM_MIN_CONFIDENCE,
+  evaluateTextQuality,
   evaluateVerificationGate,
+  isSingleBirdSidewalkFalsePositiveOoc,
   resolveAdvisoryRoutingAgency,
   type VisualContextInput,
 } from '../services/contentValidation';
@@ -283,6 +286,7 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
     let maxAiGeneratedProb: number | null = null;
     let hasLocalForensicAnomaly = false;
     let localForensicSummary: string | null = null;
+    const activeLocalForensicSignals = new Set<string>();
     const realignedAssessments: string[] = [];
 
     for (const ev of report.evidence || []) {
@@ -402,9 +406,17 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         }
 
         const evLocalForensics = parsed.localForensics || parsed.local_forensics || null;
-        const evHasLocalForensicTrigger = isLocalForensicTriggered(evLocalForensics, evSignals);
+        const evActiveLocalSignals = getActiveLocalForensicSignals(evLocalForensics, evTamperedProb);
+        const evHasLocalForensicTrigger = isLocalForensicTriggered(
+          evLocalForensics,
+          evSignals,
+          evTamperedProb
+        );
         if (evHasLocalForensicTrigger) {
           hasLocalForensicAnomaly = true;
+          for (const sig of evActiveLocalSignals) {
+            activeLocalForensicSignals.add(sig);
+          }
           if (!localForensicSummary && Array.isArray(evLocalForensics?.summary_reasons) && evLocalForensics.summary_reasons.length > 0) {
             localForensicSummary = evLocalForensics.summary_reasons.join(' ');
           }
@@ -435,9 +447,23 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
             effectiveEvStatus === 'LIKELY_CAMERA_CAPTURED' ||
             effectiveEvStatus === 'UNDETERMINED');
 
+        // Turunkan laporan lama yang sebelumnya ditandai NEEDS_MANUAL_REVIEW hanya oleh 1 sinyal forensik lokal
+        // tanpa konfirmasi ganda ketika skor v4-casia-infra-ft-gpu masih rendah (< 45%)
+        const needsUncorroboratedDowngrade =
+          effectiveEvStatus === 'NEEDS_MANUAL_REVIEW' &&
+          !evHasLocalForensicTrigger &&
+          (evAiProb === null || evAiProb < 0.5) &&
+          evTamperedProb !== null &&
+          evTamperedProb < 0.45 &&
+          !evSignals.includes('IMAGE_EDITING_SOFTWARE_DETECTED');
+
         if (needsLocalForensicRealign) {
           effectiveEvStatus = 'NEEDS_MANUAL_REVIEW';
           parsed.status = 'NEEDS_MANUAL_REVIEW';
+          parsed.signals = Array.from(new Set(evSignals));
+        } else if (needsUncorroboratedDowngrade) {
+          effectiveEvStatus = 'LIKELY_AUTHENTIC';
+          parsed.status = 'LIKELY_AUTHENTIC';
           parsed.signals = Array.from(new Set(evSignals));
         }
 
@@ -458,38 +484,53 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
           parsed.signals = Array.from(new Set(evSignals));
         }
 
+        const effectiveEvAnomalyRegions = needsUncorroboratedDowngrade ? [] : evAnomalyRegions;
+        const effectiveEvLocalForensics =
+          needsUncorroboratedDowngrade && evLocalForensics
+            ? {
+                ...evLocalForensics,
+                triggered: false,
+                suppressed_uncorroborated: true,
+                triggered_signals: [],
+                summary_reasons: [],
+              }
+            : evLocalForensics;
+
         if (
           !parsed.imageAnalysisLabel ||
           !parsed.imageAnalysisReason ||
           needsTamperedNoExifRealign ||
-          needsLocalForensicRealign
+          needsLocalForensicRealign ||
+          needsUncorroboratedDowngrade
         ) {
           const summary = formatImageAnalysisSummary({
             assessment: effectiveEvStatus,
             aiGeneratedProb: evAiProb,
             tamperedProb: evTamperedProb,
             models: parsed.models ?? null,
-            anomalyRegions: evAnomalyRegions,
-            localForensics: evLocalForensics,
+            anomalyRegions: effectiveEvAnomalyRegions,
+            localForensics: effectiveEvLocalForensics,
             signals: Array.from(new Set(evSignals)),
           });
           parsed = {
             ...parsed,
             ...summary,
             status: effectiveEvStatus,
-            anomalyRegions: evAnomalyRegions,
-            localForensics: evLocalForensics,
+            anomalyRegions: effectiveEvAnomalyRegions,
+            localForensics: effectiveEvLocalForensics,
             signals: Array.from(new Set(evSignals)),
           };
         } else {
-          parsed.anomalyRegions = evAnomalyRegions;
-          parsed.localForensics = evLocalForensics;
+          parsed.anomalyRegions = effectiveEvAnomalyRegions;
+          parsed.localForensics = effectiveEvLocalForensics;
         }
 
-        if ((needsTamperedNoExifRealign || needsLocalForensicRealign) && ev.verification) {
+        if ((needsTamperedNoExifRealign || needsLocalForensicRealign || needsUncorroboratedDowngrade) && ev.verification) {
           const realignedConf = needsTamperedNoExifRealign
             ? evTamperedProb
-            : Math.max(evTamperedProb ?? 0, Number(evLocalForensics?.combined_score) || 0.6);
+            : needsUncorroboratedDowngrade
+              ? Number(Math.min(1 - (evAiProb ?? 0), 1 - (evTamperedProb ?? 0)).toFixed(4))
+              : Math.max(evTamperedProb ?? 0, Number(evLocalForensics?.combined_score) || 0.6);
           ev.verification.aiGenerationAssessment = effectiveEvStatus;
           ev.verification.detectorConfidence = realignedConf;
           const updatedJson = JSON.stringify(parsed);
@@ -574,6 +615,7 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         missingCameraExif: !hasCameraExif,
         tamperedProb: maxTamperedProb,
         hasLocalForensicAnomaly,
+        localForensicSignals: Array.from(activeLocalForensicSignals),
         localForensicSummary,
         maxVisionConfidence: maxVisionConf,
         confirmedDamageCount: confirmedDetectionCount,
@@ -709,8 +751,11 @@ export const getReportById = async (req: Request, res: Response): Promise<any> =
         advisoryRoutingAgency:
           gate.advisoryRoutingAgency ||
           (gate.advisoryRoutingOnly ? report.aiRoutingRecommend || null : null),
+        advisoryRecommendations: gate.advisoryRecommendations,
+        activeLocalForensicSignals: gate.activeLocalForensicSignals,
         blockMediumHighRisk: gate.blockMediumHighRisk,
         preserveDrainageRisk: gate.preserveDrainageRisk,
+        suppressedFalsePositiveOoc: gate.suppressedFalsePositiveOoc,
       };
     }
 
@@ -1173,9 +1218,20 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
       // 2. Save Vision Detections idempotently (klaim kerusakan otomatis wajib >= 0.60)
       const rawVisionDetections: any[] = Array.isArray(req.body.vision_detections) ? req.body.vision_detections : [];
       const incomingWeakDetections: any[] = Array.isArray(req.body.weak_detections) ? req.body.weak_detections : [];
+      const incomingTextQuality = evaluateTextQuality(
+        report.description,
+        report.category || category || '',
+        report.subcategory || null
+      );
+      const isSuppressedSidewalkBirdOoc = isSingleBirdSidewalkFalsePositiveOoc(
+        report.category || category || '',
+        visualContext,
+        incomingTextQuality
+      );
       const isVisualOutOfContext =
-        visualContext?.is_out_of_context === true ||
-        (visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT';
+        !isSuppressedSidewalkBirdOoc &&
+        (visualContext?.is_out_of_context === true ||
+          (visualContext?.status || '').toUpperCase() === 'OUT_OF_CONTEXT');
 
       const visionDetections: any[] = isVisualOutOfContext
         ? []
@@ -1382,9 +1438,14 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
       const resolvedAnomalyRegions =
         incomingAnomalyRegions.length > 0 ? incomingAnomalyRegions : existingAnomalyRegions;
 
+      const activeSubmitLocalSignals = getActiveLocalForensicSignals(
+        resolvedLocalForensics,
+        resolvedTamperedProb
+      );
       const hasLocalForensicAnomaly = isLocalForensicTriggered(
         resolvedLocalForensics,
-        effectiveSignals
+        effectiveSignals,
+        resolvedTamperedProb
       );
       if (
         hasLocalForensicAnomaly &&
@@ -1397,7 +1458,8 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
       }
 
       const localForensicSummary =
-        Array.isArray(resolvedLocalForensics?.summary_reasons) &&
+        hasLocalForensicAnomaly &&
+          Array.isArray(resolvedLocalForensics?.summary_reasons) &&
           resolvedLocalForensics.summary_reasons.length > 0
           ? resolvedLocalForensics.summary_reasons.join(' ')
           : null;
@@ -1414,6 +1476,7 @@ export const submitAIResult = async (req: Request, res: Response): Promise<any> 
         missingCameraExif,
         tamperedProb: resolvedTamperedProb,
         hasLocalForensicAnomaly,
+        localForensicSignals: activeSubmitLocalSignals,
         localForensicSummary,
         maxVisionConfidence,
         confirmedDamageCount: visionDetections.length,
